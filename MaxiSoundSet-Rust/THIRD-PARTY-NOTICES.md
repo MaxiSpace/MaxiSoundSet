@@ -1,11 +1,15 @@
 # Third-party dependency inventory
 
-This inventory records fetched dependencies selected from Cargo.lock, including optional and build dependencies; not every listed package is linked in the Windows executable. License and copyright files included in the fetched crate packages are preserved under licenses/rust-dependencies. Applications use Slint under the Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0; its official AboutSlint widget is accessible from the top-level Components page.
+This inventory records fetched dependencies selected from Cargo.lock, including optional and build dependencies; not every listed package is linked in the Windows executable. License and copyright files included in the fetched crate packages are preserved under licenses/rust-dependencies. Applications use Slint under GNU GPL v3 (GPL-3.0-only); its official AboutSlint widget is accessible from the top-level Components page.
 
 Maxi Sound Set source is licensed under GNU GPL v3. FXSound artwork and code are not included. VB-CABLE is downloaded separately from its official vendor website and is subject to the vendor terms shown by its independent installer.
 
 | Crate | Version | License expression | Source |
 | --- | --- | --- | --- |
+| accesskit | 0.24.1 | MIT OR Apache-2.0 | [upstream](https://github.com/AccessKit/accesskit/tree/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969) |
+| accesskit_consumer | 0.38.0 | MIT OR Apache-2.0 | [upstream](https://github.com/AccessKit/accesskit/tree/c88605b96d04431f9c3c792464a0f2f253480e94) |
+| accesskit_windows | 0.34.0 | MIT OR Apache-2.0 | [upstream](https://github.com/AccessKit/accesskit/tree/c88605b96d04431f9c3c792464a0f2f253480e94) |
+| accesskit_winit | 0.33.2 | Apache-2.0 | [upstream](https://github.com/AccessKit/accesskit/tree/c88605b96d04431f9c3c792464a0f2f253480e94) |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | [upstream](https://github.com/oyvindln/adler2) |
 | aho-corasick | 1.1.5 | Unlicense OR MIT | [upstream](https://github.com/BurntSushi/aho-corasick) |
 | allocator-api2 | 0.2.21 | MIT OR Apache-2.0 | [upstream](https://github.com/zakarumych/allocator-api2) |
@@ -332,6 +336,7 @@ Maxi Sound Set source is licensed under GNU GPL v3. FXSound artwork and code are
 | url | 2.5.8 | MIT OR Apache-2.0 | [upstream](https://github.com/servo/rust-url) |
 | usvg | 0.48.1 | Apache-2.0 OR MIT | [upstream](https://github.com/linebender/resvg) |
 | utf8_iter | 1.0.4 | Apache-2.0 OR MIT | [upstream](https://github.com/hsivonen/utf8_iter) |
+| uuid | 1.26.1 | Apache-2.0 OR MIT | [upstream](https://github.com/uuid-rs/uuid) |
 | version_check | 0.9.5 | MIT/Apache-2.0 | [upstream](https://github.com/SergioBenitez/version_check) |
 | vtable | 0.5.0 | MIT OR Apache-2.0 | [upstream](https://github.com/slint-ui/slint) |
 | vtable-macro | 0.5.0 | MIT OR Apache-2.0 | [upstream](https://github.com/slint-ui/slint) |

@@ -26,7 +26,7 @@
 
 ## 📖 About MAXI SOUNDSET
 
-MAXI SOUNDSET is a Windows app for keeping loudness steady, shaping sound with an equalizer, and monitoring audio as it plays. Version 1.0.4 makes volume easier to control from the tray and improves how the app handles changes to audio devices.
+MAXI SOUNDSET is a Windows app for keeping loudness steady, shaping sound with an equalizer, and monitoring audio as it plays. Version 1.0.5 improves audio device discovery, restores playback routes more reliably, and shows update notifications in the sidebar and About page.
 
 ---
 
@@ -104,7 +104,7 @@ Check the selected playback device. If your headphones have just reconnected, re
 Sometimes, when you close the software, Windows may keep the default playback device set to the Virtual Cable. You can quickly fix this by clicking the volume icon in your Windows taskbar and changing the output back to your physical speakers or headphones.
 
 **Selecting Audio Inputs:**
-In Full mode, open the help beside Virtual Input to see which cable input to use.
+In Full mode, choose the virtual input and playback device separately. Automatic routing manages the Console and Multimedia playback defaults. If a device is missing, the app keeps your selection. Reopen the app or select Refresh to scan again.
 
 **Virtual Cable Routing Setting:**
 Ensure the **"Virtual cable routing"** option in the software is set to *Automatic*, unless you are using a different custom audio input and need to configure it manually.
@@ -156,7 +156,7 @@ MAXI SOUNDSET is licensed under the [GNU General Public License v3.0](MaxiSoundS
 
 ## 📖 درباره MAXI SOUNDSET
 
-مکسی سوندست برنامه‌ای برای ثابت نگه‌داشتن بلندی صدا، تنظیم صدا با اکولایزر و دیدن سطح صدا هنگام پخش است. در نسخهٔ ۱.۰.۴ کنترل ولوم از کنار ساعت راحت‌تر شده و برنامه تغییر دستگاه‌های صوتی را بهتر تشخیص می‌دهد.
+مکسی سوندست برنامه‌ای برای ثابت نگه‌داشتن بلندی صدا، تنظیم صدا با اکولایزر و دیدن سطح صدا هنگام پخش است. نسخهٔ ۱.۰.۵ شناسایی دستگاه‌ها و بازیابی مسیر صدا را بهبود می‌دهد و اعلان نسخهٔ جدید را در نوار کناری و صفحهٔ درباره نشان می‌دهد.
 
 ---
 
@@ -267,6 +267,8 @@ MAXI SOUNDSET is licensed under the [GNU General Public License v3.0](MaxiSoundS
 ---
 
 ## 🔄 به‌روزرسانی
+
+در حالت کامل، ورودی مجازی و دستگاه پخش را جداگانه انتخاب کنید. اگر دستگاه در دسترس نباشد، برنامه انتخاب شما را نگه می‌دارد. برای اسکن دوباره، برنامه را باز کنید یا دکمهٔ تازه‌سازی را بزنید.
 
 تب **«دربارهٔ برنامه»** امکان بررسی نسخهٔ جدید، مشاهدهٔ یادداشت انتشار و دانلود و نصب به‌روزرسانی را با انتخاب کاربر فراهم می‌کند. نصاب، مسیر نصب موجود را تشخیص می‌دهد و تنظیمات و میان‌برها را حفظ می‌کند. بررسی اجزای جانبی، از جمله کابل مجازی، مستقل از به‌روزرسانی برنامه است.
 
