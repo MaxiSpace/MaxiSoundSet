@@ -108,6 +108,172 @@ mod tests {
 
     struct Headless(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>);
     #[test]
+    fn playback_popup_survives_deactivation_until_explicit_dismissal() {
+        use slint::platform::{Key, WindowEvent};
+        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(Headless(adapter.clone(), clock.clone()))).unwrap();
+        let ui = crate::AppWindow::new().unwrap();
+        ui.set_english(true);
+        ui.set_outputs(Rc::new(slint::VecModel::from(vec!["A".into(), "B".into()])).into());
+        ui.set_output_index(1);
+        ui.set_devices_ready(true);
+        ui.set_recovery_ready(true);
+        ui.set_recovering_audio(false);
+        adapter.set_size(slint::LogicalSize::new(1280., 860.));
+        ui.show().unwrap();
+        let window = ui.window();
+        let popup_count = || WindowInner::from_pub(window).active_popups().len();
+        window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+        ui.set_run_output_issue("Select output".into());
+        ui.invoke_focus_run_issue();
+        ui.set_run_output_issue("".into());
+        assert_eq!(ui.get_run_issue_focus(), 1);
+        for dismiss_during_blur in [false, true] {
+            press(&ui, Key::Return);
+            assert_eq!(popup_count(), 1);
+            window.dispatch_event(WindowEvent::WindowActiveChanged(false));
+            clock.set(clock.get() + Duration::from_secs(4));
+            slint::platform::update_timers_and_animations();
+            assert_eq!(popup_count(), 1);
+            if dismiss_during_blur {
+                // Validation must still see and dismiss the open list without focus.
+                ui.invoke_focus_run_issue();
+                assert_eq!(popup_count(), 0);
+            }
+            window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+            if !dismiss_during_blur {
+                assert_eq!(popup_count(), 1);
+                press(&ui, Key::Escape);
+            }
+            assert_eq!(popup_count(), 0);
+            assert_eq!(ui.get_run_issue_focus(), 1);
+            assert_eq!(ui.get_output_index(), 1);
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn run_validation_requests_focus_and_minimum_feedback() {
+        use slint::platform::{Key, WindowEvent};
+        use crate::run_validation::{InputIssue, OutputIssue};
+        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(Headless(adapter.clone(), clock.clone()))).unwrap();
+        let ui = crate::AppWindow::new().unwrap();
+        ui.set_outputs(Rc::new(slint::VecModel::from(vec!["Unavailable output".into(), "Speakers".into()])).into());
+        ui.set_sources(Rc::new(slint::VecModel::from(vec!["Unavailable virtual input".into(), "VB-CABLE".into()])).into());
+        ui.set_mode(1);
+        ui.set_devices_ready(true);
+        ui.set_recovery_ready(true);
+        ui.set_recovering_audio(false);
+        ui.set_output_unavailable(true);
+        ui.set_source_unavailable(true);
+        let runs = Rc::new(Cell::new(0));
+        let calls = runs.clone();
+        ui.on_run_requested(move || calls.set(calls.get() + 1));
+        let stops = Rc::new(Cell::new(0));
+        let calls = stops.clone();
+        ui.on_toggle_audio(move || calls.set(calls.get() + 1));
+        let draw = || {
+            clock.set(clock.get() + Duration::from_millis(400));
+            slint::platform::update_timers_and_animations();
+            full_redraw(ui.window());
+            let size = ui.window().size();
+            let mut pixels = vec![slint::Rgb8Pixel::default(); (size.width * size.height) as usize];
+            assert!(adapter.draw_if_needed(|r| { r.render(&mut pixels, size.width as usize); }));
+        };
+        let contained = |bounds: &crate::ControlBounds| {
+            assert!(bounds.width > 0. && bounds.height > 0. && bounds.x >= 0. && bounds.y >= 0.
+                && bounds.x + bounds.width <= 640.1 && bounds.y + bounds.height <= 320.1,
+                "Feedback is clipped at minimum size: {bounds:?}");
+        };
+        for scale in [1., 1.5, 2.] {
+            ui.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
+            adapter.set_size(slint::LogicalSize::new(640., 320.));
+            for english in [false, true] {
+                ui.set_english(english);
+                ui.set_run_output_issue(OutputIssue::SelectedUnavailable.text(english).into());
+                ui.set_run_input_issue(InputIssue::SelectedUnavailable.text(english).into());
+                ui.show().unwrap();
+                draw();
+                let output = ui.get_run_output_feedback_bounds();
+                let input = ui.get_run_input_feedback_bounds();
+                contained(&output);
+                contained(&input);
+                assert!(output.y + output.height <= input.y, "Dual correction messages overlap: {output:?} / {input:?}");
+                let before = runs.get();
+                click(&ui, ui.get_run_button_bounds());
+                press(&ui, Key::Return);
+                press(&ui, " ");
+                assert_eq!(runs.get(), before + 3, "Known device choices blocked pointer or keyboard Run requests");
+                assert_eq!(stops.get(), 0, "Run called the Stop callback");
+                ui.set_run_output_error(true);
+                ui.set_run_input_error(true);
+                ui.invoke_focus_run_issue();
+                draw();
+                assert_eq!(ui.get_run_issue_focus(), 1, "First actionable issue did not receive focus");
+                let source_index = ui.get_source_index();
+                press(&ui, Key::Tab);
+                assert_eq!(ui.get_source_index(), source_index, "Validation focus changed the choice");
+                ui.set_run_output_issue("".into());
+                ui.set_run_output_error(false);
+                ui.invoke_focus_run_issue();
+                draw();
+                assert_eq!(ui.get_run_issue_focus(), 2, "Input issue could not receive focus independently");
+                ui.set_run_input_issue(InputIssue::CableAbsent.text(english).into());
+                ui.set_run_components_link(true);
+                ui.set_run_output_issue(OutputIssue::SelectedUnavailable.text(english).into());
+                ui.set_run_output_error(true);
+                ui.invoke_focus_run_issue();
+                draw();
+                assert_eq!(ui.get_run_issue_focus(), 1, "Dual issue gave Components priority over playback");
+                let action = ui.get_run_components_action_bounds();
+                assert!((action.height - 28.).abs() < 0.1 && action.width > 0., "Unexpected Components action size: {action:?}");
+                for (name, bounds) in [("input feedback", ui.get_run_input_feedback_bounds()), ("Run card", ui.get_sound_control_strip_bounds())] {
+                    assert!(action.x >= bounds.x - 0.1 && action.y >= bounds.y - 0.1
+                        && action.x + action.width <= bounds.x + bounds.width + 0.1
+                        && action.y + action.height <= bounds.y + bounds.height + 0.1,
+                        "Components action extends outside {name}: {action:?} / {bounds:?}");
+                }
+                ui.set_run_output_issue("".into());
+                ui.set_run_output_error(false);
+                ui.invoke_focus_run_issue();
+                draw();
+                assert_eq!(ui.get_run_issue_focus(), 3, "Install action did not receive corrective focus");
+                contained(&ui.get_run_input_feedback_bounds());
+                ui.set_run_components_link(false);
+                ui.set_run_input_issue("".into());
+                ui.set_run_input_error(false);
+            }
+        }
+        for blocked in 0..9 {
+            ui.set_devices_ready(blocked != 0);
+            ui.set_recovery_ready(blocked != 1);
+            ui.set_recovering_audio(blocked == 2);
+            ui.set_update_verifying(blocked == 3);
+            ui.set_busy(blocked == 4);
+            ui.set_components_busy(blocked == 5);
+            ui.set_device_refresh_state(if blocked == 6 { 1 } else { 0 });
+            ui.set_running(blocked == 7);
+            ui.set_run_checking(blocked == 8);
+            draw();
+            if blocked != 7 { contained(&ui.get_run_status_bounds()); }
+            let before = runs.get();
+            click(&ui, ui.get_run_button_bounds());
+            assert_eq!(runs.get(), before, "Operational state {blocked} permitted Run");
+        }
+        ui.set_run_checking(false);
+        ui.set_running(true);
+        ui.set_paused(true);
+        ui.set_busy(false);
+        draw();
+        click(&ui, ui.get_stop_button_bounds());
+        assert_eq!(stops.get(), 1, "Stop was unavailable during Pause");
+        ui.hide().unwrap();
+    }
+
+    #[test]
     #[ignore = "Opt-in software render timing, writes verification evidence"]
     fn animation_render_timing() {
         let adapter = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
@@ -159,6 +325,7 @@ mod tests {
         ui.set_app_version(env!("CARGO_PKG_VERSION").into());
         ui.set_devices_ready(true);
         ui.set_recovery_ready(true);
+        ui.set_recovering_audio(false);
         let refreshes = Rc::new(Cell::new(0));
         let calls = refreshes.clone();
         ui.on_refresh_devices(move || calls.set(calls.get() + 1));
@@ -282,6 +449,12 @@ mod tests {
             assert!(ui.get_device_help_open(), "Disabled Refresh made help inaccessible");
             press(&ui, Key::Escape);
         }
+        ui.set_recovering_audio(true);
+        draw(250);
+        let before = refreshes.get();
+        click(&ui, ui.get_device_refresh_button_bounds());
+        assert_eq!(refreshes.get(), before, "Refresh queued while audio recovery was running");
+        ui.set_recovering_audio(false);
         ui.set_running(false); ui.set_paused(false); ui.set_busy(false); ui.set_components_busy(false); ui.set_device_refresh_state(0);
         for english in [false, true] {
             ui.set_english(english); ui.set_sidebar_expanded(true); ui.set_page(0); draw(350);
@@ -313,6 +486,7 @@ mod tests {
         crate::set_eq_model(&ui, [0.; 10]);
         ui.set_devices_ready(true);
         ui.set_recovery_ready(true);
+        ui.set_recovering_audio(false);
         let sources = Rc::new(slint::VecModel::from(vec![
             slint::SharedString::from("CABLE Input"), "CABLE In 16ch".into(), "Another input".into(),
         ]));
@@ -322,12 +496,13 @@ mod tests {
         ui.set_source_index(1);
         ui.set_output_index(1);
         let calls = Rc::new(Cell::new(0));
-        for callback in [0, 1, 2, 3] {
+        for callback in 0..5 {
             let observed = calls.clone();
             match callback {
                 0 => ui.on_config_changed(move || observed.set(observed.get() + 1)),
                 1 => ui.on_refresh_devices(move || observed.set(observed.get() + 1)),
                 2 => ui.on_toggle_audio(move || observed.set(observed.get() + 1)),
+                3 => ui.on_run_requested(move || observed.set(observed.get() + 1)),
                 _ => ui.on_toggle_pause(move || observed.set(observed.get() + 1)),
             }
         }
@@ -674,8 +849,6 @@ mod tests {
                             }
                         }
                     }
-                    let (a, b) = ink.expect("Friendly device message must be painted");
-                    assert!(((a + b + 1) as f32 / (2. * scale) - (left + right) / 2.).abs() <= 3.5, "Friendly error ink is not centered");
                     if let Some(directory) = std::env::var_os("MAXI_DEVICE_ERROR_CAPTURE_DIR") {
                         let directory = std::path::PathBuf::from(directory);
                         std::fs::create_dir_all(&directory).unwrap();
@@ -685,6 +858,9 @@ mod tests {
                         encoder.set_depth(png::BitDepth::Eight);
                         encoder.write_header().unwrap().write_image_data(&pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect::<Vec<_>>()).unwrap();
                     }
+                    let (a, b) = ink.expect("Friendly device message must be painted");
+                    let ink_offset = (a + b + 1) as f32 / (2. * scale) - (left + right) / 2.;
+                    assert!(ink_offset.abs() <= 3.5, "Friendly error ink offset {ink_offset:.2}px at {width}×{height}, scale {scale}, english={english}");
                     draw(4000);
                     assert_eq!(ui.get_notice_display_text(), crate::device_invalidated_notice(english));
                     assert!(ui.get_notice_reveal() > 0.99, "Device error must keep the existing persistent-error lifetime");
@@ -720,6 +896,59 @@ mod tests {
         ui.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
         ui.window().dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button: slint::platform::PointerEventButton::Left });
         ui.window().dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button: slint::platform::PointerEventButton::Left });
+    }
+
+    #[test]
+    fn deferred_exit_actions_fit_and_respond_to_pointer_and_keyboard() {
+        use slint::platform::Key;
+        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(Headless(adapter.clone(), clock.clone()))).unwrap();
+        let ui = crate::AppWindow::new().unwrap();
+        crate::set_eq_model(&ui, [0.; 10]);
+        ui.show().unwrap();
+        let exits = Rc::new(Cell::new(0));
+        let observed = exits.clone();
+        ui.on_preserve_recovery_exit(move || observed.set(observed.get() + 1));
+        for (width, height) in [(640., 320.), (1024., 713.)] {
+            adapter.set_size(slint::LogicalSize::new(width, height));
+            for english in [false, true] {
+                ui.set_english(english);
+                ui.set_recovery_detail(if english {
+                    "Pending audio settings · previous output volume, Console, Multimedia, Communications".into()
+                } else {
+                    "تنظیمات معوق صدا · ولوم خروجی قبلی، صدای عمومی، چندرسانه‌ای، تماس‌ها".into()
+                });
+                ui.set_confirm_recovery_exit(true);
+                clock.set(clock.get() + Duration::from_millis(200));
+                slint::platform::update_timers_and_animations();
+                full_redraw(ui.window());
+                let size = ui.window().size();
+                let mut pixels = vec![slint::Rgb8Pixel::default(); (size.width * size.height) as usize];
+                assert!(adapter.draw_if_needed(|renderer| { renderer.render(&mut pixels, size.width as usize); }));
+                let cancel = ui.invoke_recovery_exit_button_bounds(false);
+                let confirm = ui.invoke_recovery_exit_button_bounds(true);
+                for button in [&cancel, &confirm] {
+                    assert!(button.width >= 180. && button.height >= 36., "Exit action is too small: {button:?}");
+                    assert!(button.x >= 0. && button.x + button.width <= width);
+                    assert!(button.y >= 0. && button.y + button.height <= height);
+                }
+                assert!((cancel.x - confirm.x).abs() >= confirm.width);
+                let before = exits.get();
+                press(&ui, Key::Return);
+                assert!(!ui.get_confirm_recovery_exit());
+                assert_eq!(exits.get(), before, "Initial focus must dismiss the dialog");
+                ui.set_confirm_recovery_exit(true);
+                press(&ui, Key::Tab);
+                press(&ui, Key::Return);
+                assert_eq!(exits.get(), before + 1);
+                click(&ui, confirm);
+                assert_eq!(exits.get(), before + 2);
+                click(&ui, cancel);
+                assert!(!ui.get_confirm_recovery_exit());
+            }
+        }
+        ui.hide().unwrap();
     }
 
     #[test]
@@ -972,26 +1201,26 @@ mod tests {
         assert_eq!(ui.get_component_display_message(), "Checking the official VB-Audio website…");
         click(&ui, ui.invoke_component_control_bounds(0));
         assert_eq!(checks.get(), 1, "Concurrent check was accepted");
-        crate::finish_component_check(&ui, true, crate::components::CheckOutcome::NewerAvailable);
+        crate::finish_component_check(&ui, crate::components::CheckOutcome::NewerAvailable);
         assert!(!ui.get_components_busy());
         assert_eq!(ui.get_component_display_message(), "A newer VB-CABLE package is available.");
         capture("en-newer");
         crate::begin_component_check(&ui);
-        crate::finish_component_check(&ui, true, crate::components::CheckOutcome::NoNewer);
+        crate::finish_component_check(&ui, crate::components::CheckOutcome::NoNewer);
         assert_eq!(ui.get_component_display_message(), "No newer VB-CABLE package is available.");
         crate::begin_component_check(&ui);
-        crate::finish_component_check(&ui, true, crate::components::CheckOutcome::InstalledVersionUnknown);
-        assert_eq!(ui.get_component_display_message(), "VB-CABLE is installed; its package version is unknown.");
+        crate::finish_component_check(&ui, crate::components::CheckOutcome::InstalledVersionUnknown);
+        assert_eq!(ui.get_component_display_message(), "VB-CABLE is installed. The package version is unknown.");
         crate::begin_component_check(&ui);
-        crate::finish_component_check(&ui, false, crate::components::CheckOutcome::NotInstalled);
-        assert_eq!(ui.get_component_display_message(), "VB-CABLE is not installed. The latest package is available.");
+        crate::finish_component_check(&ui, crate::components::CheckOutcome::NotInstalled);
+        assert_eq!(ui.get_component_display_message(), "The latest VB-CABLE package is available.");
         crate::begin_component_check(&ui);
         crate::component_error(&ui, "synthetic timeout".into());
         assert_eq!(ui.get_component_display_message(), "Could not check VB-CABLE updates. Try again.");
         assert!(!ui.get_components_busy());
         assert!(!ui.get_component_progress_visible());
         ui.set_english(false);
-        assert_eq!(ui.get_component_display_message(), "بررسی آپدیت VB-CABLE انجام نشد؛ دوباره تلاش کنید.");
+        assert_eq!(ui.get_component_display_message(), "بررسی آپدیت VB-CABLE انجام نشد. دوباره تلاش کن.");
         settle();
         capture("fa-timeout");
         ui.set_english(true);
@@ -999,11 +1228,13 @@ mod tests {
         click(&ui, ui.invoke_component_control_bounds(0));
         assert_eq!(checks.get(), 2, "Error did not allow retry");
         ui.set_component_check_state(0);
-        ui.set_component_message("Installing driver".into());
+        ui.set_component_install_status(crate::CableInstallStatus::OpeningInstaller);
         ui.set_components_busy(true);
         ui.set_components_installing(true);
         ui.set_download_progress(0.5);
-        assert_eq!(ui.get_component_display_message(), "Installing driver");
+        assert_eq!(ui.get_component_display_message(), "Opening the VB-CABLE installer. Windows may ask for permission.");
+        ui.set_english(false);
+        assert_eq!(ui.get_component_display_message(), "نصاب VB-CABLE در حال باز شدن است. ویندوز ممکن است اجازه بخواهد.");
         assert!(ui.get_component_progress_visible());
         ui.set_components_busy(false);
         ui.set_components_installing(false);
@@ -1350,9 +1581,9 @@ mod tests {
         );
         ui.set_devices_ready(true);
         ui.set_recovery_ready(true);
-        ui.set_cable_installed(false);
+        ui.set_cable_presence(3);
         assert!(ui.get_cable_warning_visible());
-        ui.set_cable_installed(true);
+        ui.set_cable_presence(1);
         assert!(!ui.get_cable_warning_visible());
         ui.set_profile(1);
         ui.set_mode(0);
@@ -1423,7 +1654,7 @@ mod tests {
                 // Reserve a 40-physical-pixel taskbar and scaled title/borders.
                 adapter.set_size(slint::LogicalSize::new((width - 16. * scale) / scale, (height - 40. - 39. * scale) / scale));
                 ui.set_sidebar_expanded(true);
-                ui.set_cable_installed(false);
+                ui.set_cable_presence(3);
                 ui.set_mode(1);
                 ui.set_profile(7);
                 for english in [false, true] {

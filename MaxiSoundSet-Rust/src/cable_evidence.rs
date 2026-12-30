@@ -351,7 +351,7 @@ fn allocated_text(value: windows::core::PWSTR) -> Result<String> {
     ensure!(!text.trim().is_empty(), "Empty endpoint identity");
     Ok(text)
 }
-fn property(
+pub(crate) fn property(
     device: &windows::Win32::Media::Audio::IMMDevice,
     key: &windows::Win32::Foundation::PROPERTYKEY,
 ) -> Result<String> {

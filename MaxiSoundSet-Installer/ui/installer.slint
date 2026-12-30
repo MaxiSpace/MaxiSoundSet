@@ -96,6 +96,7 @@ export component InstallerWindow inherits Window {
  out property<float> page-motion-progress: root.page-reveal;
  changed step => { root.motion-ready = false; page-scroll.content-y = 0px; }
  changed english => { root.motion-ready = false; page-scroll.content-y = 0px; }
+ changed error => { error-panel.content-y = 0px; }
  changed install-path => { root.install-path-changed(); }
  Timer { interval: 16ms; running: !root.motion-ready; triggered => { root.motion-ready = true; } }
  callback language-changed(); callback browse(); callback next(); callback back(); callback cancel();
@@ -116,7 +117,9 @@ export component InstallerWindow inherits Window {
  out property<length> visual-page-preferred-height: page-content.preferred-height;
  out property<length> visual-status-preferred-height: status-content.preferred-height;
  out property<InstallerBounds> visual-status-bounds: { x: status-content.absolute-position.x, y: status-content.absolute-position.y, width: status-content.width, height: status-content.height };
- out property<InstallerBounds> visual-error-bounds: { x: error-tail.absolute-position.x, y: error-tail.absolute-position.y, width: error-tail.width, height: error-tail.height };
+ out property<InstallerBounds> visual-error-bounds: { x: error-panel.absolute-position.x, y: error-panel.absolute-position.y, width: error-panel.visible-width, height: error-panel.visible-height };
+ out property<length> visual-error-scroll-range: max(0px, error-panel.content-height - error-panel.visible-height);
+ out property<length> visual-error-scroll-y: error-panel.content-y;
  out property<InstallerBounds> visual-warning-bounds: { x: close-warning.absolute-position.x, y: close-warning.absolute-position.y, width: close-warning.width, height: close-warning.height };
  out property<InstallerBounds> visual-close-bounds: { x: close-action.absolute-position.x, y: close-action.absolute-position.y, width: close-action.width, height: close-action.height };
  out property<InstallerBounds> visual-agreement-viewport-bounds: { x: agreement-list.absolute-position.x, y: agreement-list.absolute-position.y, width: agreement-list.visible-width, height: agreement-list.visible-height };
@@ -290,13 +293,15 @@ export component InstallerWindow inherits Window {
      status-content := VerticalLayout { spacing: 12px;
      if root.uninstall && root.cable-result != "": Text { text: root.cable-result; color: #a5cbd8; wrap: word-wrap; horizontal-alignment: root.english ? left : right; }
      if root.uninstall && root.cable-restart-recommended && root.cable-outcome != 4 && root.cable-outcome != 5: Text { text: root.english ? "VB-CABLE setup ran earlier. Restart Windows as recommended by VB-Audio." : "نصاب VB-CABLE قبلاً اجرا شد. طبق توصیهٔ VB-Audio ویندوز را بازراه‌اندازی کن."; color: #ffbe8d; wrap: word-wrap; horizontal-alignment: root.english ? left : right; }
-     error-tail := Text { visible: root.error != ""; width: parent.width; height: self.visible ? self.preferred-height : 0px; text: root.error; color: #ffb5ba; wrap: word-wrap; horizontal-alignment: root.english ? left : right; }
-
      }
        }
       }
-      if root.step == 1 && !root.uninstall && root.error != "": ScrollView { height: 72px;
-       Text { x: 0px; width: parent.visible-width - root.scroll-gutter; text: root.error; color: #ffb5ba; wrap: word-wrap; horizontal-alignment: root.english ? left : right; }
+      error-panel := ScrollView {
+       visible: root.error != "";
+       height: self.visible ? min(88px, error-text.preferred-height + 8px) : 0px;
+       content-height: self.visible ? error-text.preferred-height + 8px : 0px;
+       content-width: self.visible-width;
+       error-text := Text { x: 0px; y: 8px; width: parent.visible-width - root.scroll-gutter; text: root.error; color: #ffb5ba; wrap: word-wrap; horizontal-alignment: root.english ? left : right; }
       }
      }
     }

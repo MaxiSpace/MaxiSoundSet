@@ -153,7 +153,7 @@ pub fn launch_verified(installer: &VerifiedInstaller, current_version: &str) -> 
         let mut child = Command::new(&helper).arg("--update-root").arg(&root).arg("--update-from-exe").arg(&current_exe).arg("--update-version").arg(&installer.version).arg("--update-token").arg(&token).arg("--update-size").arg(installer.size.to_string()).arg("--update-sha256").arg(&installer.sha256).spawn()?;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if dir.join("ready.json").exists() { let ready: Health = read_json(&dir.join("ready.json"))?; ensure!(ready.token == token && ready.pid == child.id() && same(&ready.executable, &helper) && ready.version == installer.version, "Invalid installer readiness acknowledgement"); write_json(&dir.join("accepted.json"), &ready)?; return Ok(HealthProbe { health: None, result: dir.join("result.json"), token: token.clone(), acknowledged: true, consumed: false, helper: HelperProcess::Child(child), stage: root.join(format!(".maxi-update-{token}")), version: current_version.into() }); }
+            if dir.join("ready.json").exists() { let ready: Health = read_json(&dir.join("ready.json"))?; ensure!(ready.token == token && ready.pid == child.id() && same(&ready.executable, &helper) && ready.version == installer.version, "Invalid installer readiness acknowledgement"); write_json(&dir.join("accepted.json"), &ready)?; return Ok(HealthProbe { health: None, result: dir.join("result.json"), token: token.clone(), acknowledgement_attempted: true, consumed: false, helper: HelperProcess::Child(child), stage: root.join(format!(".maxi-update-{token}")), version: current_version.into() }); }
             if let Some(status) = child.try_wait()? { bail!("Update helper rejected the handoff ({status})"); }
             ensure!(Instant::now() < deadline, "Update helper did not accept the handoff in time");
             std::thread::sleep(Duration::from_millis(10));
@@ -199,8 +199,11 @@ impl HelperProcess {
         }
     }
 }
-pub struct HealthProbe { health: Option<PathBuf>, result: PathBuf, token: String, acknowledged: bool, consumed: bool, helper: HelperProcess, stage: PathBuf, version: String }
+pub struct HealthProbe { health: Option<PathBuf>, result: PathBuf, token: String, acknowledgement_attempted: bool, consumed: bool, helper: HelperProcess, stage: PathBuf, version: String }
 impl HealthProbe {
+    pub fn is_candidate(&self) -> bool {
+        self.health.is_some()
+    }
     pub fn from_args(args: &[String], current_version: &str) -> Result<Option<Self>> {
         if !args.iter().skip(1).any(|a| a.starts_with("--update-")) { return Ok(None); }
         version(current_version)?;
@@ -230,13 +233,14 @@ impl HealthProbe {
             ensure!(*path == root.join(format!(".maxi-update-{token}")).join("health.json"), "Update health path is not in the owned stage");
             no_links(path)?; ensure!(path.parent().is_some_and(|p| p.is_dir()), "Update stage is missing");
         }
-        Ok(Some(Self { health, result, token, acknowledged: false, consumed: false, helper, stage, version: current_version.into() }))
+        Ok(Some(Self { health, result, token, acknowledgement_attempted: false, consumed: false, helper, stage, version: current_version.into() }))
     }
     pub fn acknowledge(&mut self, current_version: &str) -> Result<()> {
-        if self.acknowledged { return Ok(()); }
+        if self.acknowledgement_attempted { return Ok(()); }
+        self.acknowledgement_attempted = true;
         version(current_version)?;
         if let Some(path) = &self.health { write_json(path, &Health { token: self.token.clone(), pid: std::process::id(), executable: canonical(&std::env::current_exe()?)?, version: current_version.into() })?; }
-        self.acknowledged = true; Ok(())
+        Ok(())
     }
     pub fn poll_result(&mut self) -> Result<Option<UpdateResult>> {
         if self.consumed { return Ok(None); }
@@ -345,7 +349,7 @@ mod tests {
     }
     #[test] fn update_result_token_and_recorded_result_take_priority_over_helper_exit() {
         let root=watcher_fixture_root(); let token=token().unwrap(); let stage=root.join(format!(".maxi-update-{token}")); fs::create_dir(&stage).unwrap(); let result=root.join("result.json");
-        let mut probe=HealthProbe { health:None,result:result.clone(),token:token.clone(),acknowledged:true,consumed:false,helper:HelperProcess::Unavailable("owned fixture helper already exited".into()),stage:stage.clone(),version:"1.0.3".into() };
+        let mut probe=HealthProbe { health:None,result:result.clone(),token:token.clone(),acknowledgement_attempted:true,consumed:false,helper:HelperProcess::Unavailable("owned fixture helper already exited".into()),stage:stage.clone(),version:"1.0.3".into() };
         let recorded=UpdateResult {status:UpdateStatus::Updated,version:"1.0.3".into(),message:"owned fixture result".into(),backup_path:None};
         fs::write(&result,serde_json::to_vec(&ResultEnvelope {token:"0".repeat(32),result:recorded.clone()}).unwrap()).unwrap();
         assert!(probe.poll_result().is_err()); assert!(!probe.consumed);
@@ -364,7 +368,7 @@ mod tests {
         let observer=HelperProcess::observe(child.id(),&executable);
         assert!(matches!(&observer,HelperProcess::Handle(_)), "owned fixture process handle was not verified");
         child.wait().unwrap();
-        let mut probe=HealthProbe {health:None,result:root.join("missing-result.json"),token:token.clone(),acknowledged:true,consumed:false,helper:observer,stage:root.join(format!(".maxi-update-{token}")),version:"1.0.3".into()};
+        let mut probe=HealthProbe {health:None,result:root.join("missing-result.json"),token:token.clone(),acknowledgement_attempted:true,consumed:false,helper:observer,stage:root.join(format!(".maxi-update-{token}")),version:"1.0.3".into()};
         let result=probe.poll_result().unwrap().unwrap(); assert_eq!(result.status,UpdateStatus::Failed); assert!(result.backup_path.is_none()); assert!(probe.poll_result().unwrap().is_none());
         fs::remove_dir_all(root).unwrap();
     }

@@ -1,4 +1,4 @@
-use crate::{cable_evidence, settings};
+use crate::{cable_evidence, settings, CableInstallStatus};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -18,9 +18,9 @@ pub struct PackageState {
 pub enum Event {
     Metadata(PackageState),
     Progress(f32),
-    Message(String),
-    CheckFinished { installed: bool, outcome: CheckOutcome },
-    Done(bool),
+    InstallStatus(CableInstallStatus),
+    CheckFinished(CheckOutcome),
+    Done,
     Downloaded,
     Error(String),
 }
@@ -73,7 +73,7 @@ impl Manager {
         let tx = self.tx.clone();
         let previous = self.state.clone();
         thread::spawn(move || {
-            let result = (|| -> Result<Option<bool>> {
+            let result = (|| -> Result<()> {
                 let mut state = previous;
                 if !install && !force_download { state.latest = latest_pack()?; }
                 let _ = tx.send(Event::Metadata(state.clone()));
@@ -81,15 +81,12 @@ impl Manager {
                 if !install && !force_download {
                     settings::write_json(&data.join("components.json"), &state)?;
                     let found = installed()?;
-                    let _ = tx.send(Event::CheckFinished {
-                        installed: found,
-                        outcome: check_outcome(&state, found),
-                    });
-                    return Ok(None);
+                    let _ = tx.send(Event::CheckFinished(check_outcome(&state, found)));
+                    return Ok(());
                 }
 
                 let acquired = crate::official_cable::acquire_package(&data, force_download, |p| { let _ = tx.send(Event::Progress(p)); })?;
-                let _ = tx.send(Event::Message(if acquired.reused { "Using the verified saved VB-CABLE package." } else { "The official VB-CABLE package was downloaded and verified." }.into()));
+                let _ = tx.send(Event::InstallStatus(if acquired.reused { CableInstallStatus::SavedPackage } else { CableInstallStatus::Verified }));
                 let selected_pack = acquired.pack;
                 if !acquired.reused { state.latest = selected_pack; }
                 let installer = acquired.installer;
@@ -98,14 +95,14 @@ impl Manager {
                     settings::write_json(&data.join("components.json"), &state)?;
                     let _ = tx.send(Event::Metadata(state));
                     let _ = tx.send(Event::Downloaded);
-                    return Ok(None);
+                    return Ok(());
                 }
                 state.sha256 = hash.clone();
                 let before = cable_evidence::observe_native();
                 let prior = cable_evidence::read_record(&data);
                 let mut evidence = cable_evidence::InstallRecord::pending_with_prior(before.clone(), hash, prior.as_ref());
                 settings::write_json(&data.join(cable_evidence::RECORD_FILE), &evidence)?;
-                let _ = tx.send(Event::Message("Windows will request administrator access for the official VB-CABLE installer. Installing a new driver may require a restart.".into()));
+                let _ = tx.send(Event::InstallStatus(CableInstallStatus::OpeningInstaller));
                 log::info!(
                     "Launching official VB-CABLE installer: {}",
                     installer.display()
@@ -128,16 +125,13 @@ impl Manager {
                 }
                 settings::write_json(&data.join("components.json"), &state)?;
                 let _ = tx.send(Event::Metadata(state));
-                let _ = tx.send(Event::Message(if detected { "VB-CABLE is available. Select Full boost and your playback device." } else { "Installer finished; VB-CABLE is not available yet. Restart Windows, then refresh devices. Check Log if it remains absent." }.into()));
-                Ok(Some(detected))
+                let _ = tx.send(Event::InstallStatus(if detected { CableInstallStatus::Ready } else { CableInstallStatus::NotDetected }));
+                let _ = tx.send(Event::Done);
+                Ok(())
             })();
-            match result {
-                Ok(Some(found)) => { let _ = tx.send(Event::Done(found)); }
-                Ok(None) => {}
-                Err(e) => {
-                    log::error!("Audio components: {e:#}");
-                    let _ = tx.send(Event::Error(format!("{e:#}")));
-                }
+            if let Err(e) = result {
+                log::error!("Audio components: {e:#}");
+                let _ = tx.send(Event::Error(format!("{e:#}")));
             }
         });
     }
@@ -146,7 +140,7 @@ impl Manager {
         for e in &events {
             match e {
                 Event::Metadata(s) => self.state = s.clone(),
-                Event::CheckFinished { .. } | Event::Done(_) | Event::Downloaded | Event::Error(_) => self.busy = false,
+                Event::CheckFinished(_) | Event::Done | Event::Downloaded | Event::Error(_) => self.busy = false,
                 _ => (),
             }
         }
@@ -161,7 +155,6 @@ pub fn installed() -> Result<bool> {
 }
 pub fn latest_pack() -> Result<u32> { crate::official_cable::latest_pack() }
 fn download_package(data: &Path, pack: u32, tx: &Sender<Event>) -> Result<(PathBuf, String)> {
-    let _ = tx.send(Event::Message("Downloading the official VB-CABLE package over verified HTTPS…".into()));
     crate::official_cable::download_package(data, pack, |p| {let _ = tx.send(Event::Progress(p));})
 }
 fn launch_installer(path: &Path) -> Result<u32> {crate::official_cable::launch_installer(path)}
@@ -197,9 +190,9 @@ mod tests {
         manager.busy = true;
         let state = PackageState { latest: 46, confirmed_pack: 45, sha256: String::new() };
         manager.tx.send(Event::Metadata(state)).unwrap();
-        manager.tx.send(Event::CheckFinished { installed: true, outcome: CheckOutcome::NewerAvailable }).unwrap();
+        manager.tx.send(Event::CheckFinished(CheckOutcome::NewerAvailable)).unwrap();
         let events = manager.poll();
-        assert!(matches!(events.as_slice(), [Event::Metadata(_), Event::CheckFinished { .. }]));
+        assert!(matches!(events.as_slice(), [Event::Metadata(_), Event::CheckFinished(CheckOutcome::NewerAvailable)]));
         assert_eq!(manager.state.latest, 46);
         assert!(!manager.busy, "a finished check must allow retry");
         manager.busy = true;

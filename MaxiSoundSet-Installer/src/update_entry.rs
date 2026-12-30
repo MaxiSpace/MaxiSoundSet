@@ -170,7 +170,7 @@ mod native_health_verification {
     use std::{fs, os::windows::process::CommandExt, process::Stdio};
 
     const CHILD_TEST: &str = "update_entry::native_health_verification::synthetic_health_child";
-    const MODES: [&str; 8] = ["valid", "early-exit", "exit-during-grace", "wrong-pid", "wrong-token", "wrong-version", "wrong-image", "malformed-json"];
+    const MODES: [&str; 9] = ["valid", "early-exit", "exit-during-grace", "no-health-timeout", "wrong-pid", "wrong-token", "wrong-version", "wrong-image", "malformed-json"];
 
     fn evidence_directory() -> Result<PathBuf> {
         let workspace = shared::canonical(Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).context("Missing workspace")?)?;
@@ -243,13 +243,17 @@ mod native_health_verification {
         match mode.as_str() {
             "wrong-pid" => health.pid = health.pid.checked_add(1).context("PID overflow")?,
             "wrong-token" => health.token = if token == "0".repeat(32) { "1".repeat(32) } else { "0".repeat(32) },
-            "wrong-version" => health.version = "1.0.3".into(),
+            "wrong-version" => health.version = "1.0.4".into(),
             "wrong-image" => health.executable = root.join("other-image.bin"),
             _ => (),
         }
-        if mode == "malformed-json" { fs::write(stage.join("health.json"), b"not a JSON health record")?; }
-        else { shared::write_json(&stage.join("health.json"), &health)?; }
+        if mode == "malformed-json" {
+            fs::write(stage.join("health.json"), b"not a JSON health record")?;
+        } else if mode != "no-health-timeout" {
+            shared::write_json(&stage.join("health.json"), &health)?;
+        }
         if mode == "exit-during-grace" { std::thread::sleep(Duration::from_millis(500)); return Ok(()); }
+        let deadline = Instant::now() + Duration::from_secs(if mode == "no-health-timeout" { 40 } else { 12 });
         while !stage.join("release-child").try_exists()? {
             ensure!(Instant::now() < deadline, "Parent did not release the health worker");
             std::thread::sleep(Duration::from_millis(5));
@@ -284,12 +288,17 @@ mod native_health_verification {
             "valid" => None,
             "early-exit" => Some("Updated application exited before startup was verified"),
             "exit-during-grace" => Some("Updated application exited during startup confirmation"),
+            "no-health-timeout" => Some("Updated application did not confirm startup within thirty seconds"),
             "malformed-json" => Some("expected ident at line 1 column 2"),
             _ => Some("Updated application health acknowledgement is invalid"),
         };
         let validation = (|| -> Result<()> {
             ensure!(observed_error.as_deref() == expected, "{mode}: unexpected health outcome: {observed_error:?}");
             if mode == "valid" { ensure!(elapsed_ms >= 2000 && alive_at_return, "Valid health did not prove the live two-second grace"); }
+            if mode == "no-health-timeout" {
+                ensure!(elapsed_ms >= 30_000 && alive_at_return && !stage.join("health.json").try_exists()?,
+                    "The genuine deadline must reject a live child without a health receipt");
+            }
             if ["wrong-pid", "wrong-token", "wrong-version", "wrong-image", "malformed-json"].contains(&mode) {
                 ensure!(alive_at_return, "Invalid health case exited instead of being rejected while alive");
             }
@@ -310,7 +319,7 @@ mod native_health_verification {
         })();
         let exit = child.finish(&stage)?;
         ensure!(exit.success(), "{mode}: worker test failed; inspect its log");
-        let stored_health = if mode == "early-exit" || mode == "malformed-json" { None } else { Some(shared::read_json::<Health>(&stage.join("health.json"))?) };
+        let stored_health = if ["early-exit", "malformed-json", "no-health-timeout"].contains(&mode) { None } else { Some(shared::read_json::<Health>(&stage.join("health.json"))?) };
         let record = serde_json::json!({"case":mode,"status":if validation.is_ok(){"passed"}else{"failed"},"worker":receipt,
             "elapsed_ms":elapsed_ms,"child_alive_at_await_return":alive_at_return,"observed_error":observed_error,
             "expected_version":request.version,"stored_health":stored_health,
@@ -323,7 +332,9 @@ mod native_health_verification {
     #[test]
     #[ignore = "requires MAXI_NATIVE_HEALTH_DIR; launches only private copies of this libtest executable"]
     fn native_subprocess_health_accepts_only_live_matching_child() -> Result<()> {
-        ensure!(operations::VERSION == "1.0.4", "This acceptance fixture targets 1.0.4");
+        ensure!(shared::payload_version(operations::APP)? == operations::VERSION, "Embedded candidate PE version differs");
+        ensure!(shared::version(operations::VERSION)? > shared::version("1.0.4")?,
+            "Wrong-version fixture needs a strictly older released version");
         let evidence = evidence_directory()?;
         let nonce = shared::token()?;
         let run = evidence.join(format!("native-health-{nonce}"));
@@ -341,6 +352,7 @@ mod native_health_verification {
         let result = (|| -> Result<()> { for mode in MODES { cases.push(run_case(&run, &nonce, mode)?); } Ok(()) })();
         let report = serde_json::json!({"status":if result.is_ok(){"passed"}else{"failed"},"error":result.as_ref().err().map(|error|format!("{error:#}")),
             "scope":"Production await_health gate with bounded native libtest subprocesses; synthetic health only",
+            "target_version":operations::VERSION,
             "synthetic_health_child":true,"authentic_application_launched":false,"production_handoff_or_transaction_run":false,
             "source_test_executable":source,"copied_test_executable":copy,"source_and_copy_sha256":source_sha256,"cases":cases});
         fs::write(run.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
@@ -349,18 +361,20 @@ mod native_health_verification {
     }
 }
 
-/// Runs only the two reviewed abort paths of the production helper. The setup
+/// Runs only reviewed abort paths of the production helper. The setup
 /// subprocess is libtest; no normal installer/app entry or success path is used.
 #[cfg(test)]
 mod native_handoff_negatives {
     use super::*;
+    use crate::operations::archived_install::Archive;
     use sha2::{Digest, Sha256};
     use std::{collections::BTreeMap, fs, os::windows::{fs::OpenOptionsExt, process::CommandExt}, process::Stdio};
 
     const WORKER: &str = "update_entry::native_handoff_negatives::restricted_handoff_worker";
-    const OLD_SHA256: &str = "c71f3d2573ad848dca778e38479293e39b15f5e294401ef255dfb8609b8da5e5";
+    const OLD_VERSION: &str = "1.0.4";
     const CORRUPTION: &[u8] = b"Owned handoff fixture: deliberately not a PE executable";
-    const MODES: [&str; 2] = ["unaccepted", "changed-after-ready"];
+    const PENDING_MARKER: &[u8] = br#"{"volume_id":"missing-fixture-endpoint","original_scalar":0.4,"source_id":"","original_defaults":[]}"#;
+    const MODES: [&str; 3] = ["unaccepted", "changed-after-ready", "pending-recovery-after-ready"];
     type Tree = BTreeMap<String, serde_json::Value>;
 
     fn workspace() -> Result<PathBuf> {
@@ -396,8 +410,23 @@ mod native_handoff_negatives {
         Ok(serde_json::json!({"registration":values,"startup":platform::text(platform::RUN_KEY,"MaxiSoundSet")?,"raw_update_metadata":platform::UpdateMetadataSnapshot::capture()?.record()}))
     }
     fn expected_message(mode: &str) -> &'static str {
-        if mode == "unaccepted" { "Application did not accept this helper; no exit was requested" }
-        else { "Installer SHA-256 mismatch; previous application could not be restarted safely: Installer SHA-256 mismatch" }
+        match mode {
+            "unaccepted" => "Application did not accept this helper; no exit was requested",
+            "changed-after-ready" => "Installer SHA-256 mismatch; previous application could not be restarted safely: Installer SHA-256 mismatch",
+            "pending-recovery-after-ready" => "UPD_RECOVERY: audio recovery is not clear; previous application could not be restarted safely: Audio recovery must be clear before relaunch",
+            _ => unreachable!(),
+        }
+    }
+    fn expected_tree(mut initial: Tree, mode: &str) -> Tree {
+        let replacement = match mode {
+            "changed-after-ready" => Some(("MaxiSoundSet.exe", CORRUPTION)),
+            "pending-recovery-after-ready" => Some(("Data\\recovery.json", PENDING_MARKER)),
+            _ => None,
+        };
+        if let Some((path, bytes)) = replacement {
+            initial.insert(path.into(), serde_json::json!({"size":bytes.len(),"sha256":digest(bytes)}));
+        }
+        initial
     }
     struct OwnedChild(Child);
     impl Drop for OwnedChild {
@@ -441,7 +470,7 @@ mod native_handoff_negatives {
         // TLS isolation is installed on this exact worker/test thread BEFORE all
         // platform registry operations and remains alive through run()+snapshot.
         let scope = platform::TestScope::new(&case, false)?;
-        platform::register(&root, "1.0.3", true, 123)?;
+        platform::register(&root, OLD_VERSION, true, 123)?;
         platform::test_set_startup("owned startup sentinel --preserve")?;
         let before = tree(&root, &root)?; let metadata_before = metadata()?;
         let setup_bytes = fs::read(&setup)?;
@@ -462,14 +491,18 @@ mod native_handoff_negatives {
         ensure!(result.token == token && result.result.status == UpdateStatus::Failed && result.result.version == operations::VERSION
             && result.result.backup_path.is_none() && result.result.message == expected_message(&mode), "Helper failed outside the intended abort branch");
         let after = tree(&root, &root)?;
-        let mut expected = before.clone();
+        let expected = expected_tree(before.clone(), &mode);
         if mode == "unaccepted" {
             ensure!(!helper.join("accepted.json").try_exists()? && elapsed_ms >= 15000, "Unaccepted helper did not exercise its real fifteen-second deadline");
         } else {
             let accepted: Health = shared::read_json(&helper.join("accepted.json"))?;
             ensure!(accepted.pid == std::process::id() && accepted.token == token && shared::same(&accepted.executable,&setup) && accepted.version == operations::VERSION, "Parent did not supply matching acceptance");
-            expected.insert("MaxiSoundSet.exe".into(), serde_json::json!({"size":CORRUPTION.len(),"sha256":digest(CORRUPTION)}));
-            ensure!(fs::read(root.join("MaxiSoundSet.exe"))? == CORRUPTION, "Corruption did not persist through both validations");
+            if mode == "changed-after-ready" {
+                ensure!(fs::read(root.join("MaxiSoundSet.exe"))? == CORRUPTION, "Corruption did not persist through both validations");
+            } else {
+                ensure!(fs::read(root.join("Data/recovery.json"))? == PENDING_MARKER,
+                    "The helper did not preserve the pending audio marker");
+            }
         }
         ensure!(after == expected && metadata()? == metadata_before, "Helper changed files/data/startup/registration beyond intentional fixture corruption");
         ensure!(!root.join(format!(".maxi-update-{token}")).exists(), "Helper reached the transaction stage");
@@ -479,15 +512,16 @@ mod native_handoff_negatives {
         Ok(())
     }
 
-    fn run_case(base: &Path, nonce: &str, mode: &str, source: &Path, old: &[u8]) -> Result<serde_json::Value> {
+    fn run_case(base: &Path, nonce: &str, mode: &str, source: &Path, old: &Archive) -> Result<serde_json::Value> {
         let case = base.join(mode); fs::create_dir(&case)?;
         let root = case.join("App"); fs::create_dir(&root)?; fs::create_dir(root.join("Data"))?;
         for name in shared::OWNED_FILES { fs::write(root.join(name), format!("Owned old fixture: {name}"))?; }
-        fs::write(root.join("MaxiSoundSet.exe"), old)?;
+        fs::write(root.join("MaxiSoundSet.exe"), &old.app)?;
+        fs::write(root.join("Uninstall.exe"), &old.setup)?;
         fs::write(root.join("Data/settings.json"), b"{\"hotkeys\":[{\"enabled\":false,\"virtual_key\":121}],\"unknown\":\"preserve\"}\r\n")?;
         fs::write(root.join("Data/log.bin"), [0, 1, 255, 10])?; fs::write(root.join("unrelated.txt"), b"preserve unrelated fixture")?;
-        shared::write_json(&root.join(shared::MARKER), &serde_json::json!({"identity":shared::IDENTITY,"root":root,"version":"1.0.3","files":shared::OWNED_FILES,
-            "desktop":true,"startup":true,"integrated":true,"sha256":OLD_SHA256}))?;
+        shared::write_json(&root.join(shared::MARKER), &serde_json::json!({"identity":shared::IDENTITY,"root":root,"version":old.version,"files":shared::OWNED_FILES,
+            "desktop":true,"startup":true,"integrated":true,"sha256":old.app_sha256}))?;
         let before = tree(&root, &root)?;
         let token = shared::token()?;
         let temp = case.join("Temp"); fs::create_dir(&temp)?;
@@ -509,13 +543,21 @@ mod native_handoff_negatives {
         let ready: Health = shared::read_json(&helper.join("ready.json"))?;
         ensure!(ready.pid == child.0.id() && ready.token == token && ready.version == operations::VERSION && shared::same(&ready.executable,&setup), "Real helper readiness identity differs");
         ensure!(!helper.join("accepted.json").try_exists()? && tree(&root,&root)? == before, "Fixture changed before acceptance decision");
-        let corruption_lock = if mode == "changed-after-ready" {
-            fs::write(root.join("MaxiSoundSet.exe"), CORRUPTION)?;
-            // Allow identity/hash reads, deny repair/rename until worker is done.
-            let lock = fs::OpenOptions::new().read(true).share_mode(1).open(root.join("MaxiSoundSet.exe"))?;
-            shared::write_json(&helper.join("accepted.json"), &ready)?;
-            Some(lock)
-        } else { None };
+        let corruption_lock = match mode {
+            "changed-after-ready" => {
+                fs::write(root.join("MaxiSoundSet.exe"), CORRUPTION)?;
+                // Allow identity/hash reads, deny repair/rename until worker is done.
+                let lock = fs::OpenOptions::new().read(true).share_mode(1).open(root.join("MaxiSoundSet.exe"))?;
+                shared::write_json(&helper.join("accepted.json"), &ready)?;
+                Some(lock)
+            }
+            "pending-recovery-after-ready" => {
+                fs::write(root.join("Data/recovery.json"), PENDING_MARKER)?;
+                shared::write_json(&helper.join("accepted.json"), &ready)?;
+                None
+            }
+            _ => None,
+        };
         let deadline = Instant::now() + Duration::from_secs(22);
         let exit = loop {
             if let Some(status) = child.0.try_wait()? { break status; }
@@ -527,8 +569,7 @@ mod native_handoff_negatives {
         let result: ResultEnvelope = shared::read_json(&helper.join("result.json"))?;
         ensure!(complete["pid"].as_u64() == Some(child.0.id() as u64) && complete["mode"].as_str() == Some(mode), "Completion does not match child");
         ensure!(result.token == token && result.result.status == UpdateStatus::Failed && result.result.message == expected_message(mode) && result.result.backup_path.is_none(), "Final envelope does not match intended abort");
-        let mut expected = before;
-        if mode == "changed-after-ready" { expected.insert("MaxiSoundSet.exe".into(), serde_json::json!({"size":CORRUPTION.len(),"sha256":digest(CORRUPTION)})); }
+        let expected = expected_tree(before, mode);
         ensure!(tree(&root,&root)? == expected && complete["metadata_before"] == complete["metadata_after"], "Final parent snapshot differs");
         drop(corruption_lock);
         let record = serde_json::json!({"case":mode,"status":"passed","worker_entry":entry,"worker_complete":complete,"exit_code":exit.code(),"setup_sha256":digest(&fs::read(&setup)?)});
@@ -537,22 +578,22 @@ mod native_handoff_negatives {
     }
 
     #[test]
-    #[ignore = "requires workspace MAXI_NATIVE_HANDOFF_DIR; runs only two reviewed production helper abort paths"]
+    #[ignore = "requires workspace MAXI_NATIVE_HANDOFF_DIR; runs only reviewed production helper abort paths"]
     fn native_helper_rejects_unaccepted_and_changed_identity_handoffs() -> Result<()> {
-        ensure!(operations::VERSION == "1.0.4", "Handoff acceptance fixture targets 1.0.4");
-        let old_path = workspace()?.join("releases/v1.0.3/MAXI-SOUNDSET-v1.0.3.exe");
-        shared::no_links(&old_path)?;
-        let old = fs::read(&old_path)?;
-        ensure!(digest(&old) == OLD_SHA256 && shared::payload_version(&old)? == "1.0.3", "Archived old application is not authentic 1.0.3");
-        ensure!(shared::payload_version(operations::APP)? == "1.0.4", "Embedded application version differs");
+        let old = Archive::load(&workspace()?, OLD_VERSION)?;
+        ensure!(shared::payload_version(operations::APP)? == operations::VERSION, "Embedded application version differs");
+        ensure!(shared::version(operations::VERSION)? > shared::version(old.version)?, "Fixture requires an update newer than the released archive");
         let source = shared::canonical(&std::env::current_exe()?)?;
         let nonce = shared::token()?;
         let base = evidence()?.join(format!("handoff-{nonce}")); fs::create_dir(&base)?;
         let mut cases = Vec::new();
-        let outcome = (|| -> Result<()> { for mode in MODES { cases.push(run_case(&base,&nonce,mode,&source,&old)?); } ensure!(fs::read(&old_path)? == old,"Archived source changed"); Ok(()) })();
+        let outcome = (|| -> Result<()> {
+            for mode in MODES { cases.push(run_case(&base,&nonce,mode,&source,&old)?); }
+            old.verify_unchanged()
+        })();
         let report = serde_json::json!({"status":if outcome.is_ok(){"passed"}else{"failed"},"error":outcome.as_ref().err().map(|error|format!("{error:#}")),
             "scope":"Real helper run readiness/acceptance abort paths; copied libtest setup; emulated registry; no app launch or upgrade transaction",
-            "old_source":old_path,"old_app_sha256":OLD_SHA256,"embedded_current_app_sha256":digest(operations::APP),"setup_test_executable":source,"cases":cases});
+            "released_archive":old.receipt(),"target_version":operations::VERSION,"embedded_current_app_sha256":digest(operations::APP),"setup_test_executable":source,"cases":cases});
         fs::write(base.join("report.json"),serde_json::to_vec_pretty(&report)?)?;
         eprintln!("Restricted handoff negative evidence: {}",base.join("report.json").display());
         outcome

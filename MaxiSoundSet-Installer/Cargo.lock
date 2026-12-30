@@ -2586,13 +2586,15 @@ dependencies = [
 
 [[package]]
 name = "maxi-soundset-setup"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "chrono",
  "embed-resource",
+ "i-slint-core",
  "log",
  "png 0.17.16",
+ "raw-window-handle",
  "regex",
  "reqwest",
  "serde",
@@ -4196,6 +4198,7 @@ dependencies = [
  "num-traits",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "unicode-segmentation",
  "vtable",

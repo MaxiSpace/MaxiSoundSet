@@ -9,6 +9,7 @@ export struct ConflictRow { pid: int, name: string, exe: string }
 export struct LogRow { time: string, level: string, message: string }
 export struct HotkeyRow { name: string, chord: string, enabled: bool, error: string }
 export struct ControlBounds { x: length, y: length, width: length, height: length }
+export enum CableInstallStatus { idle, preparing, downloading, saved-package, verified, opening-installer, ready, not-detected, saved, failed }
 
 export global Locale { in-out property <bool> rtl: true; }
 export global Viewport {
@@ -36,6 +37,7 @@ component Action inherits Rectangle {
     in property <bool> reveal-on-focus: true;
     in property <string> text;
     in property <bool> primary: false;
+    in property <bool> accent-fill: false;
     in property <bool> selected: false;
     in property <bool> enabled: true;
     in property <length> corner-radius: 14px;
@@ -54,7 +56,11 @@ component Action inherits Rectangle {
     property <float> visual-scale: !root.enabled ? 1 : touch.pressed ? 0.98 : touch.has-hover ? 1.02 : 1;
     animate visual-scale { duration: 150ms; easing: cubic-bezier(0.16,1,0.3,1); }
     Rectangle { x: (root.width - self.width)/2; y: (root.height - self.height)/2; width: root.width * root.visual-scale; height: root.height * root.visual-scale;
-        border-radius: root.icon-only ? min(self.width, self.height) / 2 : root.corner-radius; background: !root.enabled ? #0c162b : root.icon-only ? (touch.pressed ? #74aaf13b : touch.has-hover ? #74aaf129 : #74aaf114) : touch.pressed ? #06132d : touch.has-hover ? #0b2b58 : #00193f;
+        border-radius: root.icon-only ? min(self.width, self.height) / 2 : root.corner-radius;
+        background: !root.enabled ? #0c162b
+            : root.icon-only ? (touch.pressed ? #74aaf13b : touch.has-hover ? #74aaf129 : #74aaf114)
+            : root.accent-fill ? (touch.pressed ? #163c70 : touch.has-hover ? #2864a5 : #205491)
+            : touch.pressed ? #06132d : touch.has-hover ? #0b2b58 : #00193f;
         drop-shadow-color: !root.icon-only && touch.has-hover && root.enabled ? #58b3f238 : #58b3f200; drop-shadow-blur: 16px;
         animate background, drop-shadow-color { duration: 150ms; easing: ease-out; }
         Rectangle { border-radius: root.icon-only ? min(self.width, self.height) / 2 : root.corner-radius; background: transparent; border-width: !root.icon-only && (root.selected || touch.pressed) ? 1px : 0px; border-color: #81dfff60; drop-shadow-color: !root.icon-only && touch.has-hover && root.enabled ? #6fceff36 : transparent; drop-shadow-blur: 4px; animate drop-shadow-color { duration: 150ms; } }
@@ -82,7 +88,7 @@ component Toggle inherits Rectangle {
     min-height: 35px; preferred-height: 35px; vertical-stretch: 0;
     min-width: root.compact ? 95px : 130px; background: transparent;
     forward-focus: focus;
-    accessible-role: checkbox; accessible-label: root.text; accessible-checked: root.checked; accessible-enabled: root.enabled;
+    accessible-role: checkbox; accessible-label: root.text; accessible-checkable: true; accessible-checked: root.checked; accessible-enabled: root.enabled;
     accessible-action-default => { root.flip(); }
     function flip() { if root.enabled { root.checked = !root.checked; root.toggled(); } }
     Rectangle { width: 48px; height: 28px; x: Locale.rtl ? parent.width - self.width : 0px; y: (parent.height - self.height)/2;
@@ -95,7 +101,7 @@ component Toggle inherits Rectangle {
             animate width { duration: 110ms; easing: ease-out; }
         }
     }
-    Text { horizontal-alignment: Locale.rtl ? right : left; x: Locale.rtl ? 0px : 59px; width: max(0px, parent.width - 59px); height: parent.height; text: root.text; color: root.enabled ? Colors.text : Colors.muted; font-size: 12px; vertical-alignment: center; overflow: elide; }
+    Text { accessible-role: none; horizontal-alignment: Locale.rtl ? right : left; x: Locale.rtl ? 0px : 59px; width: max(0px, parent.width - 59px); height: parent.height; text: root.text; color: root.enabled ? Colors.text : Colors.muted; font-size: 12px; vertical-alignment: center; overflow: elide; }
     focus := FocusScope { enabled: root.enabled; focus-changed-event => { if self.has-focus { Viewport.reveal(root.absolute-position.x, root.absolute-position.y, root.height); } } key-pressed(e) => { if e.text == " " || e.text == Key.Return { root.flip(); return accept; } return reject; } }
     touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { focus.focus(); root.flip(); } }
 }
@@ -118,7 +124,7 @@ component HotkeySettingRow inherits Rectangle {
             Text { horizontal-alignment: Locale.rtl ? right : left; text: root.error; color: root.error != "" ? #ffad9b : Colors.muted; font-size: 10px; overflow: elide; }
         }
         Text { layout-order: Locale.rtl ? -1 : 1; text: root.capturing ? (Locale.rtl ? "ترکیب را بزن…" : "Press shortcut…") : root.chord; width: 135px; color: root.capturing ? #a6e8ff : Colors.muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
-        Toggle { layout-order: Locale.rtl ? -2 : 2; compact: true; width: 104px; text: root.enabled ? (Locale.rtl ? "فعال" : "On") : (Locale.rtl ? "خاموش" : "Off"); checked <=> root.enabled; toggled => { root.toggle(root.index, root.enabled); } }
+        Toggle { layout-order: Locale.rtl ? -2 : 2; compact: true; width: 104px; text: root.enabled ? (Locale.rtl ? "فعال" : "On") : (Locale.rtl ? "خاموش" : "Off"); accessible-label: root.name; checked <=> root.enabled; toggled => { root.toggle(root.index, root.enabled); } }
         Action { layout-order: Locale.rtl ? -3 : 3; width: 90px; text: root.capturing ? (Locale.rtl ? "لغو ضبط" : "Cancel") : (Locale.rtl ? "تغییر" : "Record"); selected: root.capturing; clicked => { root.record(root.index); } }
         Action { layout-order: Locale.rtl ? -4 : 4; width: 78px; text: Locale.rtl ? "خاموش" : "Clear"; enabled: root.enabled; clicked => { root.clear(root.index); } }
     }
@@ -131,6 +137,12 @@ component HelpButton inherits Rectangle {
     in property <string> label;
     // Structured VB-CABLE copy is opt-in; other help bodies keep their text layout.
     in property <bool> cable-input-body: false;
+    property <string> cable-standard-note: Locale.rtl ? "برای استفادهٔ معمول." : "For everyday use.";
+    property <string> cable-multichannel-note: Locale.rtl ? "تا ۱۶ کانال؛ برای کارهای چندکاناله." : "Up to 16 channels, for multichannel workflows.";
+    property <string> cable-quality-note: Locale.rtl ? "هر دو مناسب استریو و اکولایزرند؛ 16ch نشانهٔ کیفیت بالاتر نیست." : "Both support stereo and EQ; 16ch does not mean higher quality.";
+    property <string> help-summary: root.title + "\n" + (root.cable-input-body
+        ? "CABLE Input. " + root.cable-standard-note + "\nCABLE In 16ch. " + root.cable-multichannel-note + "\n" + root.cable-quality-note
+        : root.message);
     in property <bool> context-active: true;
     in property <int> close-request: 0;
     changed context-active => { if !root.context-active { root.close-help(); } }
@@ -175,6 +187,15 @@ component HelpButton inherits Rectangle {
         // focus target avoids a change handler on its synthetic is-open flag.
         forward-focus: close-focus;
         popup-focus := FocusScope {
+            property <bool> announce-help: false;
+            Timer {
+                interval: 600ms;
+                running: true;
+                triggered => {
+                    self.stop();
+                    popup-focus.announce-help = true;
+                }
+            }
             capture-key-pressed(event) => {
                 if root.expanded-help && (event.text == Key.Tab || event.text == Key.Backtab) { close-focus.focus(); return accept; }
                 if root.expanded-help && event.text == Key.Escape { root.dismiss-help(); return accept; }
@@ -188,6 +209,13 @@ component HelpButton inherits Rectangle {
             }
             key-pressed(event) => { if !root.expanded-help && (event.text == Key.Escape || event.text == Key.Return) { root.close-help(); return accept; } return reject; }
             Rectangle { border-radius: 16px; background: transparent; drop-shadow-color: #0000004d; drop-shadow-blur: 18px; drop-shadow-offset-y: 3px;
+                // Let Windows process close-button focus before announcing a single live node.
+                if popup-focus.announce-help: Rectangle {
+                    width: parent.width; height: parent.height;
+                    accessible-role: text;
+                    accessible-label: root.help-summary;
+                    accessible-live-region: polite;
+                }
                 // Fixed PNGs derived from the adjacent SVG sources avoid the
                 // software renderer's per-slice SVG rasterization rounding bug.
                 Image { width: parent.width; height: parent.height; source: @image-url("../assets/surface-help.png", nine-slice(16)); }
@@ -219,13 +247,13 @@ component HelpButton inherits Rectangle {
                         cable-layout := VerticalLayout { spacing: 8px;
                             VerticalLayout { spacing: 4px;
                                 Text { text: "CABLE Input"; horizontal-alignment: left; color: Colors.text; font-size: 12px; font-weight: 700; }
-                                Text { text: Locale.rtl ? "برای استفادهٔ معمول." : "For everyday use."; horizontal-alignment: Locale.rtl ? right : left; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
+                                Text { text: root.cable-standard-note; horizontal-alignment: Locale.rtl ? right : left; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
                             }
                             VerticalLayout { spacing: 4px;
                                 Text { text: "CABLE In 16ch"; horizontal-alignment: left; color: Colors.text; font-size: 12px; font-weight: 700; }
-                                Text { text: Locale.rtl ? "تا ۱۶ کانال؛ برای کارهای چندکاناله." : "Up to 16 channels, for multichannel workflows."; horizontal-alignment: Locale.rtl ? right : left; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
+                                Text { text: root.cable-multichannel-note; horizontal-alignment: Locale.rtl ? right : left; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
                             }
-                            Text { text: Locale.rtl ? "هر دو مناسب استریو و اکولایزرند؛ 16ch نشانهٔ کیفیت بالاتر نیست." : "Both support stereo and EQ; 16ch does not mean higher quality."; horizontal-alignment: Locale.rtl ? right : left; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
+                            Text { text: root.cable-quality-note; horizontal-alignment: Locale.rtl ? right : left; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
                         }
                         }
                     }
@@ -265,6 +293,7 @@ component ComboBox inherits Rectangle {
     in property <bool> reveal-on-focus: true;
     in property <[string]> model;
     in property <bool> enabled: true;
+    in property <bool> rejected: false;
     in-out property <int> current-index: 0;
     property <string> current-value: root.model[root.current-index];
     // Presentation only: selection, popup rows and accessibility retain current-value.
@@ -273,12 +302,14 @@ component ComboBox inherits Rectangle {
     out property <ControlBounds> closed-text-bounds: {x: closed-text.absolute-position.x, y: closed-text.absolute-position.y, width: closed-text.width, height: closed-text.height};
     out property <ControlBounds> closed-icon-bounds: {x: closed-icon.absolute-position.x, y: closed-icon.absolute-position.y, width: closed-icon.width, height: closed-icon.height};
     out property <string> full-value: root.current-value;
-    property <bool> expanded: false;
+    // Temporary focus loss does not dismiss a popup or remove its UIA rows.
+    out property <bool> expanded: popup.is-open;
+    out property <bool> has-keyboard-focus: focus.has-focus;
     callback selected(string);
     min-height: 36px; preferred-height: 36px; vertical-stretch: 0;
     min-width: 150px; horizontal-stretch: 1;
-    border-radius: 12px; border-width: 1px;
-    border-color: focus.has-focus || root.expanded ? Colors.accent : Colors.border;
+    border-radius: 12px; border-width: root.rejected ? 2px : 1px;
+    border-color: root.rejected ? #ff9da4 : focus.has-focus || root.expanded ? Colors.accent : Colors.border;
     background: !root.enabled ? #0c162b : touch.pressed ? #06132d : touch.has-hover ? #0b2b58 : #00193f;
     animate background, border-color { duration: 160ms; easing: ease-out; }
     accessible-role: combobox; accessible-enabled: root.enabled;
@@ -293,12 +324,12 @@ component ComboBox inherits Rectangle {
         }
     }
     public function open-menu() { if root.enabled && root.model.length > 0 { popup.show(); } }
-    public function close-menu() { popup.close(); root.expanded = false; }
+    public function close-menu() { popup.close(); focus.focus(); }
     // Fixed visual geometry keeps width-dependent presentation out of the
     // control's intrinsic layout measurement (and reserves the icon in RTL too).
     Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: transparent;
-        closed-text := Text { x: Locale.rtl ? 35px : 12px; width: max(0px, root.width - 47px); height: parent.height; horizontal-alignment: Locale.rtl ? right : left; text: root.closed-label; color: root.enabled ? Colors.text : Colors.muted; overflow: elide; vertical-alignment: center; }
-        closed-icon := Text { x: Locale.rtl ? 12px : root.width - 27px; width: 15px; height: parent.height; text: root.expanded ? "−" : "+"; color: Colors.muted; vertical-alignment: center; horizontal-alignment: center; }
+        closed-text := Text { accessible-role: none; x: Locale.rtl ? 35px : 12px; width: max(0px, root.width - 47px); height: parent.height; horizontal-alignment: Locale.rtl ? right : left; text: root.closed-label; color: root.enabled ? Colors.text : Colors.muted; overflow: elide; vertical-alignment: center; }
+        closed-icon := Text { accessible-role: none; x: Locale.rtl ? 12px : root.width - 27px; width: 15px; height: parent.height; text: root.expanded ? "−" : "+"; color: Colors.muted; vertical-alignment: center; horizontal-alignment: center; }
     }
     focus := FocusScope { enabled: root.enabled; focus-changed-event => { if self.has-focus && root.reveal-on-focus { Viewport.reveal(root.absolute-position.x, root.absolute-position.y, root.height); } }
         key-pressed(event) => {
@@ -309,13 +340,34 @@ component ComboBox inherits Rectangle {
         }
     }
     touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { focus.focus(); root.open-menu(); } }
+    if root.rejected && (focus.has-focus || root.expanded): Rectangle {
+        x: 4px; y: 4px; width: root.width - 8px; height: root.height - 8px;
+        border-radius: 8px; border-width: 1px; border-color: Colors.text; background: transparent;
+    }
     popup := PopupWindow {
         x: clamp(0px, 8px - root.absolute-position.x, Viewport.width - root.width - 8px - root.absolute-position.x); y: clamp(root.height + 6px, 8px - root.absolute-position.y, Viewport.height - self.height - 8px - root.absolute-position.y); width: root.width;
         height: min(root.model.length, 6) * 38px + 16px;
         close-policy: close-on-click-outside;
         forward-focus: menu-focus;
         menu-focus := FocusScope {
-            focus-changed-event => { root.expanded = self.has-focus; }
+            accessible-role: list;
+            accessible-label: root.accessible-label;
+            accessible-item-count: root.model.length;
+            accessible-delegate-focus: root.current-index;
+            property <bool> entered-menu: false;
+            // AT Collapse returns focus to the owner, but Slint can retain the
+            // open popup. Close it on the next turn, after focus
+            // delivery; never steal focus from an unrelated control.
+            Timer {
+                interval: 0ms;
+                running: menu-focus.entered-menu && root.has-keyboard-focus && !menu-focus.has-focus;
+                triggered => {
+                    if root.has-keyboard-focus && !menu-focus.has-focus { root.close-menu(); }
+                }
+            }
+            focus-changed-event => {
+                if self.has-focus { self.entered-menu = true; }
+            }
             key-pressed(event) => {
                 if event.text == Key.Escape || event.text == Key.Return { root.close-menu(); return accept; }
                 if event.text == Key.UpArrow { root.choose(root.current-index - 1); return accept; }
@@ -323,8 +375,8 @@ component ComboBox inherits Rectangle {
                 return reject;
             }
             Rectangle { border-radius: 23px; background: transparent; drop-shadow-color: #0000004d; drop-shadow-blur: 16px; drop-shadow-offset-y: 3px;
-                Image { width: parent.width; height: parent.height; source: @image-url("../assets/surface-dropdown.png", nine-slice(23)); }
-                property <float> reveal: menu-focus.has-focus ? 1 : 0;
+                Image { accessible-role: none; width: parent.width; height: parent.height; source: @image-url("../assets/surface-dropdown.png", nine-slice(23)); }
+                property <float> reveal: root.expanded ? 1 : 0;
                 animate reveal { duration: 200ms; easing: cubic-bezier(0.16,1,0.3,1); }
                 x: (parent.width - self.width)/2; y: 0px;
                 width: parent.width * (0.95 + 0.05 * self.reveal);
@@ -332,16 +384,59 @@ component ComboBox inherits Rectangle {
                 opacity: self.reveal;
                 ScrollView { content-y: -max(0, root.current-index - 5) * 38px; VerticalLayout { padding: 8px; spacing: 2px; alignment: start;
                     for item[i] in root.model: Rectangle {
+                        accessible-role: list-item;
+                        accessible-label: item;
+                        accessible-item-selectable: true;
+                        accessible-item-selected: i == root.current-index;
+                        accessible-item-index: i;
+                        accessible-action-default => { root.choose(i); root.close-menu(); }
                         min-height: 36px; max-height: 36px; vertical-stretch: 0; border-radius: 10px;
                         background: row-touch.pressed ? Colors.overlay-pressed : row-touch.has-hover ? Colors.overlay-hover : i == root.current-index ? Colors.overlay-selected : transparent;
                         border-width: i == root.current-index ? 1px : 0px; border-color: Colors.accent;
                         animate background { duration: 140ms; easing: ease-out; }
-                        Text { horizontal-alignment: Locale.rtl ? right : left; x: 10px; width: parent.width - 20px; height: parent.height; y: menu-focus.has-focus ? 0px : -6px; opacity: menu-focus.has-focus ? 1 : 0; animate y, opacity { duration: 160ms; delay: min(i, 12) * 18ms; easing: cubic-bezier(0.16,1,0.3,1); } text: item; color: Colors.text; overflow: elide; vertical-alignment: center; }
+                        Text { accessible-role: none; horizontal-alignment: Locale.rtl ? right : left; x: 10px; width: parent.width - 20px; height: parent.height; y: root.expanded ? 0px : -6px; opacity: root.expanded ? 1 : 0; animate y, opacity { duration: 160ms; delay: min(i, 12) * 18ms; easing: cubic-bezier(0.16,1,0.3,1); } text: item; color: Colors.text; overflow: elide; vertical-alignment: center; }
                         row-touch := TouchArea { mouse-cursor: pointer; clicked => { root.choose(i); root.close-menu(); } }
                     }
                 } }
             }
         }
+    }
+}
+
+component RunIssue inherits Rectangle {
+    in property <string> message;
+    in property <bool> rejected;
+    in property <string> action-text;
+    in property <string> action-label: root.action-text;
+    out property <bool> action-focused: issue-action.has-keyboard-focus;
+    out property <ControlBounds> feedback-bounds: {x: root.absolute-position.x, y: root.absolute-position.y, width: root.width, height: root.height};
+    out property <ControlBounds> action-bounds: {x: issue-action.absolute-position.x, y: issue-action.absolute-position.y, width: issue-action.width, height: issue-action.height};
+    callback action();
+    height: root.message == "" ? 0px : root.action-text == "" ? message-text.y + message-text.height : issue-action.y + issue-action.height;
+    visible: root.message != "";
+    public function focus-action() { issue-action.focus(); }
+    property <color> issue-color: root.rejected ? #ffb5bc : #ffd089;
+    Rectangle {
+        x: Locale.rtl ? parent.width - self.width : 0px; y: 6px; width: 14px; height: 14px;
+        border-radius: 7px; background: root.issue-color;
+        Text {
+            width: parent.width; height: parent.height;
+            text: "!"; color: #192339; font-size: 11px; font-weight: 750;
+            horizontal-alignment: center; vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    message-text := Text {
+        x: Locale.rtl ? 0px : 20px; y: 5px; width: parent.width - 20px; height: self.preferred-height;
+        text: root.message; color: root.issue-color; font-size: 12px; wrap: word-wrap;
+        horizontal-alignment: Locale.rtl ? right : left;
+        accessible-role: text; accessible-label: root.message;
+    }
+    issue-action := Action {
+        x: Locale.rtl ? parent.width - self.width - 20px : 20px; y: message-text.y + message-text.height + 4px;
+        width: min(104px, root.width - 20px); height: 28px;
+        visible: root.action-text != ""; enabled: self.visible && root.visible; reveal-on-focus: false;
+        text: root.action-text; accessible-label: root.action-label; clicked => { root.action(); }
     }
 }
 
@@ -515,21 +610,35 @@ component NavAction inherits Rectangle {
     out property <bool> has-keyboard-focus: focus.has-focus;
     in property <bool> reveal-on-focus: true;
     in property <string> text; in property <image> icon;
+    in property <string> notice-text;
+    in property <string> notice-version;
     in property <bool> selected: false; in property <bool> expanded: true;
     in property <int> order: 0;
     out property <length> icon-local-x: nav-icon.x;
     out property <bool> icon-aligned: abs(nav-icon.x - (Locale.rtl ? root.width - nav-icon.width - 15px : 15px)) < 0.1px;
+    property <bool> has-notice: root.notice-version != "";
+    property <bool> show-notice-text: root.has-notice && root.expanded && root.width >= 58px + nav-notice-text.preferred-width;
     callback clicked();
     min-height: 38px; max-height: 38px; preferred-height: 38px; vertical-stretch: 0; border-radius: 23px;
     drop-shadow-color: touch.has-hover ? #59bef832 : transparent; drop-shadow-blur: 12px; animate drop-shadow-color { duration: 150ms; } border-width: 1px;
     border-color: root.selected ? #6d98c999 : #38507760;
     background: root.overlay ? (touch.pressed ? Colors.overlay-pressed : touch.has-hover ? Colors.overlay-hover : root.selected ? Colors.overlay-selected : transparent) : touch.pressed ? #06132d : touch.has-hover ? #153354 : root.selected ? #163353 : #00193f;
     animate background, border-color { duration: 180ms; easing: ease-out; }
-    accessible-role: button; accessible-label: root.text;
+    accessible-role: button;
+    accessible-label: root.has-notice ? root.text + ". " + root.notice-text + " (" + root.notice-version + ")" : root.text;
     accessible-action-default => { root.clicked(); }
     forward-focus: focus;
     nav-icon := Image { source: root.icon; width: 22px; height: 22px; x: Locale.rtl ? parent.width - self.width - 15px : 15px; y: (parent.height - self.height)/2; colorize: root.selected ? #77e2ef : #acc2dc; animate colorize { duration: 180ms; easing: ease-out; } }
-    Text { horizontal-alignment: Locale.rtl ? right : left; x: Locale.rtl ? 10px : 48px; width: max(0px,parent.width - 58px); height: parent.height; text: root.text; color: Colors.text; font-size: 13px; font-weight: root.selected ? 700 : 500; vertical-alignment: center; opacity: root.expanded ? 1 : 0; animate opacity { duration: 180ms; delay: root.expanded ? root.order * 18ms : 0ms; easing: ease-out; } overflow: elide; }
+    Text { horizontal-alignment: Locale.rtl ? right : left; x: Locale.rtl ? 10px : 48px; width: max(0px,parent.width - 58px); height: root.show-notice-text ? 18px : parent.height; text: root.text; color: Colors.text; font-size: 13px; font-weight: root.selected ? 700 : 500; vertical-alignment: center; opacity: root.expanded ? 1 : 0; animate opacity { duration: 180ms; delay: root.expanded ? root.order * 18ms : 0ms; easing: ease-out; } overflow: elide; }
+    nav-notice-text := Text {
+        x: Locale.rtl ? 10px : 48px; y: 21px; width: max(0px, parent.width - 58px); height: 15px;
+        visible: root.show-notice-text; text: root.notice-text; color: #aed2ff; font-size: 10px; font-weight: 700; overflow: elide;
+        horizontal-alignment: Locale.rtl ? right : left; vertical-alignment: center;
+    }
+    if root.has-notice && !root.show-notice-text: Rectangle {
+        x: Locale.rtl ? nav-icon.x - 3px : nav-icon.x + nav-icon.width - 4px; y: nav-icon.y - 2px;
+        width: 8px; height: 8px; border-radius: 4px; background: #aed2ff; border-width: 1px; border-color: Colors.bg;
+    }
     focus := FocusScope { focus-changed-event => { if self.has-focus && root.reveal-on-focus { Viewport.reveal(root.absolute-position.x, root.absolute-position.y, root.height); } } key-pressed(e) => { if e.text == Key.Return || e.text == " " { root.clicked(); return accept; } return reject; } }
     touch := TouchArea { mouse-cursor: pointer; clicked => { focus.focus(); root.clicked(); } }
     if focus.has-focus: Rectangle { background: transparent; border-radius: 23px; border-width: 1px; border-color: Colors.accent; }
@@ -574,11 +683,21 @@ export component AppWindow inherits Window {
     out property <bool> component-header-stacked: body-host.width < 520px;
     out property <ControlBounds> component-heading-bounds: {x: components-heading.absolute-position.x, y: components-heading.absolute-position.y, width: components-heading.width, height: components-heading.height};
     out property <string> component-display-message: root.component-check-state == 1 ? (root.english ? "Checking the official VB-Audio website…" : "در حال بررسی وب‌سایت رسمی VB-Audio…")
-        : root.component-check-state == 2 ? (root.english ? "A newer VB-CABLE package is available." : "بستهٔ جدیدتری برای VB-CABLE موجود است.")
-        : root.component-check-state == 3 ? (root.english ? "No newer VB-CABLE package is available." : "بستهٔ جدیدتری برای VB-CABLE موجود نیست.")
-        : root.component-check-state == 4 ? (root.english ? "VB-CABLE is installed; its package version is unknown." : "کابل VB-CABLE نصب است؛ نسخهٔ بستهٔ آن نامشخص است.")
-        : root.component-check-state == 5 ? (root.english ? "Could not check VB-CABLE updates. Try again." : "بررسی آپدیت VB-CABLE انجام نشد؛ دوباره تلاش کنید.")
-        : root.component-check-state == 6 ? (root.english ? "VB-CABLE is not installed. The latest package is available." : "کابل VB-CABLE نصب نیست؛ آخرین بسته موجود است.") : root.component-message;
+        : root.component-check-state == 2 ? (root.english ? "A newer VB-CABLE package is available." : "بسته جدیدتری برای VB-CABLE موجود است.")
+        : root.component-check-state == 3 ? (root.english ? "No newer VB-CABLE package is available." : "بسته جدیدتری برای VB-CABLE موجود نیست.")
+        : root.component-check-state == 4 ? (root.english ? "VB-CABLE is installed. The package version is unknown." : "درایور VB-CABLE نصب است. نسخه بسته مشخص نیست.")
+        : root.component-check-state == 5 ? (root.english ? "Could not check VB-CABLE updates. Try again." : "بررسی آپدیت VB-CABLE انجام نشد. دوباره تلاش کن.")
+        : root.component-check-state == 6 ? (root.english ? "The latest VB-CABLE package is available." : "آخرین بسته VB-CABLE در دسترس است.")
+        : root.component-install-status == CableInstallStatus.preparing ? (root.english ? "Preparing the official VB-CABLE package…" : "در حال آماده‌سازی بسته رسمی VB-CABLE…")
+        : root.component-install-status == CableInstallStatus.downloading ? (root.english ? "Downloading the official VB-CABLE package…" : "در حال دانلود بسته رسمی VB-CABLE…")
+        : root.component-install-status == CableInstallStatus.saved-package ? (root.english ? "Using the verified saved package." : "بسته ذخیره‌شده تایید شد و برای نصب استفاده می‌شود.")
+        : root.component-install-status == CableInstallStatus.verified ? (root.english ? "Download complete. The package was verified." : "دانلود کامل شد. بسته تایید شد.")
+        : root.component-install-status == CableInstallStatus.opening-installer ? (root.english ? "Opening the VB-CABLE installer. Windows may ask for permission." : "نصاب VB-CABLE در حال باز شدن است. ویندوز ممکن است اجازه بخواهد.")
+        : root.component-install-status == CableInstallStatus.ready ? (root.english ? "VB-CABLE is ready. Choose Full boost / virtual cable." : "درایور VB-CABLE آماده است. «بوست کامل / کابل مجازی» را انتخاب کن.")
+        : root.component-install-status == CableInstallStatus.not-detected ? (root.english ? "VB-CABLE has not appeared yet. Restart Windows." : "درایور VB-CABLE هنوز شناسایی نشده. ویندوز را دوباره راه‌اندازی کن.")
+        : root.component-install-status == CableInstallStatus.saved ? (root.english ? "Download complete. The package is saved and ready to install." : "دانلود کامل شد. بسته ذخیره شده و آماده نصب است.")
+        : root.component-install-status == CableInstallStatus.failed ? (root.english ? "The VB-CABLE operation failed. Open Log for the reason." : "عملیات VB-CABLE کامل نشد. برای دیدن دلیل، «گزارش فعالیت» را باز کن.")
+        : "";
     out property <bool> component-progress-visible: root.components-busy && root.components-installing;
     public function component-control-bounds(index: int) -> ControlBounds {
         if index == 0 { return {x: updates-action.absolute-position.x, y: updates-action.absolute-position.y, width: updates-action.width, height: updates-action.height}; }
@@ -614,8 +733,19 @@ export component AppWindow inherits Window {
         } else { root.sidebar-expanded = !root.sidebar-expanded; }
     }
     public function select-page(index: int) { root.close-device-help(); root.page = index; if root.compact-menu-open { root.close-sidebar-menu(); } }
+    function select-about() {
+        if root.app-update-notice-version == "" { root.select-page(6); return; }
+        if root.compact-menu-presented { root.dismiss-sidebar-menu(); }
+        root.select-page(6);
+        update-heading.focus();
+        about-scroll.content-y = clamp(about-scroll.content-y + about-scroll.absolute-position.y - update-card.absolute-position.y + 8px, min(0px, about-scroll.visible-height - about-scroll.content-height), 0px);
+        root.open-app-update-notice();
+    }
     property <bool> sidebar-open: root.sidebar-expanded && !root.compact;
     property <bool> log-header-stacked: body-host.width < 740px;
+    property <length> log-debug-width: root.english ? 95px : 135px;
+    property <length> log-actions-width: root.log-debug-width + 128px + 129px + 2 * 8px;
+    property <length> log-level-width: root.english ? 50px : 58px;
     out property <bool> log-header-fits: log-heading.absolute-position.x >= body-host.absolute-position.x && log-heading.absolute-position.x + log-heading.width <= body-host.absolute-position.x + body-host.width && log-actions.absolute-position.x >= body-host.absolute-position.x && log-actions.absolute-position.x + log-actions.width <= body-host.absolute-position.x + body-host.width && log-actions.absolute-position.y + log-actions.height <= body-host.absolute-position.y + body-host.height;
     background: @linear-gradient(135deg, #090e22 0%, #00193f 100%);
     default-font-family: "Vazir";
@@ -634,11 +764,73 @@ export component AppWindow inherits Window {
     in-out property <string> volume-notice;
     in-out property <string> audio-error;
     in property <int> device-refresh-state: 0;
+    in property <bool> scanning;
+    in property <bool> scan-queued;
+    in property <[image]> refresh-frames;
+    in property <int> inventory-status: 0;
+    out property <string> scan-label: root.scanning || root.run-checking
+        ? (root.english ? "Checking audio devices…" : "در حال بررسی دستگاه‌های صوتی…")
+        : (root.english ? "Refresh devices" : "به‌روزرسانی دستگاه‌ها");
+    property <string> inventory-message: root.inventory-status == 1
+        ? (root.english ? "No active playback devices. Connect or enable a device." : "دستگاه پخش فعالی پیدا نشد. یک دستگاه را وصل یا فعال کن.")
+        : root.inventory-status == 2 && root.output-index == 0
+        ? (root.english ? "Windows has no default playback device. Choose an output." : "ویندوز خروجی پیش‌فرض ندارد. یک دستگاه پخش انتخاب کن.") : "";
+    in property <bool> can-replace-route;
+    in property <[string]> recovery-targets;
+    in-out property <int> recovery-index: 0;
+    callback replace-route();
+    out property <ControlBounds> recovery-action-bounds;
+    out property <angle> refresh-angle: root.scanning || root.run-checking ? 360deg * mod(animation-tick(), 950ms) / 950ms : 0deg;
     in property <bool> output-unavailable: false;
     in property <bool> source-unavailable: false;
+    in property <string> run-output-issue;
+    in property <string> run-input-issue;
+    in property <bool> run-output-error;
+    in property <bool> run-input-error;
+    in property <bool> run-components-link;
+    in property <bool> run-checking: false;
+    property <length> run-input-feedback-height;
+    property <int> run-input-focus;
+    property <int> run-issue-focus-request;
+    out property <int> run-issue-focus: playback-device-combo.has-keyboard-focus ? 1 : root.mode == 1 ? root.run-input-focus : 0;
+    out property <ControlBounds> run-output-feedback-bounds: run-output-feedback.feedback-bounds;
+    out property <ControlBounds> run-input-feedback-bounds;
+    out property <ControlBounds> run-components-action-bounds;
+    out property <ControlBounds> run-button-bounds: {x: run-action.absolute-position.x, y: run-action.absolute-position.y, width: run-action.width, height: run-action.height};
+    out property <ControlBounds> stop-button-bounds: {x: stop-action.absolute-position.x, y: stop-action.absolute-position.y, width: stop-action.width, height: stop-action.height};
+    out property <ControlBounds> run-status-bounds: {x: run-status-text.absolute-position.x, y: run-status-text.absolute-position.y, width: run-status-text.width, height: run-status-text.height};
+    property <bool> can-request-run: root.devices-ready && root.recovery-ready && !root.scanning && !root.scan-queued && !root.run-checking && !root.recovering-audio && !root.update-verifying && !root.running && !root.busy && !root.components-busy && root.device-refresh-state != 1;
+    property <string> run-status: root.run-checking || (root.scanning && !root.running) ? root.scan-label
+        : root.busy
+        ? (root.running ? (root.english ? "Stopping audio processing and restoring sound…" : "در حال توقف پردازش و بازیابی صدا…") : (root.english ? "Starting audio processing…" : "در حال شروع پردازش صدا…"))
+        : root.running ? ""
+        : root.recovering-audio ? (root.english ? "Restoring audio…" : "در حال بازیابی صدا…")
+        : root.scan-queued ? (root.english ? "Waiting to refresh devices…" : "در انتظار به‌روزرسانی دستگاه‌ها…")
+        : root.components-busy ? (root.english ? "Preparing audio components…" : "در حال آماده‌سازی افزونه‌های صوتی…")
+        : root.update-verifying ? (root.english ? "Verifying the app update…" : "در حال بررسی به‌روزرسانی برنامه…")
+        : !root.recovery-ready && root.can-replace-route ? (root.english ? "Reconnect the previous output or select a recovery output below." : "خروجی قبلی را وصل کن یا پایین‌تر مقصد بازیابی را انتخاب کن.")
+        : !root.recovery-ready ? (root.english ? "Audio recovery is pending. Reconnect the previous output or choose speakers or headphones as the Windows default." : "بازیابی صدا کامل نشده. دستگاه قبلی را وصل کن یا بلندگو یا هدفون را خروجی پیش‌فرض ویندوز کن.")
+        : root.device-refresh-state == 1 || root.device-refresh-state >= 3 ? root.device-notice-text
+        : !root.devices-ready ? (root.english ? "Checking audio devices…" : "در حال بررسی دستگاه‌های صوتی…")
+        : root.inventory-message;
+    public function focus-run-issue() {
+        if root.page != 0 || root.compact-menu-presented || root.confirm-recovery-exit || root.pending-conflict >= 0 { return; }
+        if playback-device-combo.expanded { playback-device-combo.close-menu(); }
+        // The Full-mode control is conditional and handles the request locally.
+        root.run-issue-focus-request += 1;
+        if root.run-output-issue != "" && playback-device-combo.enabled && root.outputs.length > 0 {
+            playback-device-combo.focus();
+        }
+    }
     property <bool> device-notice-dismissed: false;
-    property <bool> device-notice-visible: root.device-refresh-state != 0 && !root.device-notice-dismissed;
-    property <string> device-notice-text: root.device-refresh-state == 1 ? (root.english ? "Checking audio devices…" : "در حال بررسی دستگاه‌های صوتی…") : root.device-refresh-state == 3 ? (root.english ? "Could not refresh devices. Try Refresh again." : "به‌روزرسانی دستگاه‌ها انجام نشد. دوباره به‌روزرسانی را بزن.") : root.output-unavailable || (root.mode == 1 && root.source-unavailable) ? (root.english ? "Device list updated. Select an available audio device before Run." : "فهرست دستگاه‌ها به‌روز شد. پیش از اجرا، دستگاه صوتیِ در دسترس را انتخاب کن.") : (root.english ? "Device list updated." : "فهرست دستگاه‌ها به‌روز شد.");
+    property <bool> device-notice-visible: root.device-refresh-state != 0 && !root.device-notice-dismissed && (root.page != 0 || root.run-status != root.device-notice-text);
+    property <string> device-notice-text:
+        root.device-refresh-state == 1 ? (root.english ? "Checking audio devices…" : "در حال بررسی دستگاه‌های صوتی…")
+        : root.device-refresh-state == 3 ? (root.english ? "Device check failed. Select Refresh devices." : "بررسی دستگاه‌ها انجام نشد. «به‌روزرسانی دستگاه‌ها» را بزن.")
+        : root.device-refresh-state == 4 ? (root.english ? "Device check incomplete. Select Refresh devices." : "بررسی دستگاه‌ها کامل نشد. «به‌روزرسانی دستگاه‌ها» را بزن.")
+        : root.inventory-message != "" ? root.inventory-message
+        : root.output-unavailable || (root.mode == 1 && root.source-unavailable) ? (root.english ? "Devices refreshed. Choose an available device." : "دستگاه‌ها به‌روز شدند. یک دستگاه در دسترس انتخاب کن.")
+        : (root.english ? "Devices refreshed." : "دستگاه‌ها به‌روز شدند.");
     changed device-refresh-state => {
         root.device-notice-dismissed = false;
         device-notice-hold.stop();
@@ -662,7 +854,7 @@ export component AppWindow inherits Window {
             root.notice-display-error = true;
         } else if root.device-notice-visible {
             root.notice-display-text = root.device-notice-text;
-            root.notice-display-error = root.device-refresh-state == 3;
+            root.notice-display-error = root.device-refresh-state >= 3;
         } else if root.volume-notice != "" {
             root.notice-display-text = root.volume-notice;
             root.notice-display-error = false;
@@ -705,13 +897,15 @@ export component AppWindow inherits Window {
     in property <string> app-version;
     property <string> version-label: "v" + root.app-version;
     out property <string> sidebar-brand-text: root.english ? "MAXI\nSOUNDSET" : "مکسی سَوندسِت";
-    out property <string> log-label: root.english ? "Log" : "لاگ";
+    out property <string> log-label: root.english ? "Log" : "گزارش فعالیت";
     out property <string> gain-label: root.english ? "GAIN" : "بهره صدا";
     in property <string> rust-version;
     in property <string> slint-version: "1.18.0";
     in property <string> dependency-versions;
     in-out property <int> app-update-state: 0; // 0 idle, 1 checking, 2 current, 3 available, 4 error, 5 download, 6 verify, 7 handoff, 8 cancelled, 9 updated, 10 rolled back, 11 recovery required
     in-out property <string> app-latest-version: "";
+    in-out property <string> app-update-notice-version: "";
+    in-out property <bool> app-update-auto-check: true;
     in-out property <float> app-update-progress: 0;
     in-out property <bool> app-update-installable: false;
     in-out property <bool> app-release-notes-ready: false;
@@ -754,7 +948,25 @@ export component AppWindow inherits Window {
     in property <bool> busy: false;
     in property <bool> devices-ready: false;
     in property <bool> recovery-ready: false;
-    out property <bool> cable-warning-visible: root.devices-ready && !root.cable-installed;
+    in property <bool> recovering-audio: true;
+    in property <bool> update-verifying: false;
+    in property <bool> recovery-exit-available: false;
+    in property <string> recovery-detail: "";
+    in-out property <bool> confirm-recovery-exit: false;
+    public function recovery-exit-button-bounds(confirm: bool) -> ControlBounds {
+        return confirm
+            ? { x: recovery-exit-confirm.absolute-position.x, y: recovery-exit-confirm.absolute-position.y, width: recovery-exit-confirm.width, height: recovery-exit-confirm.height }
+            : { x: recovery-exit-cancel.absolute-position.x, y: recovery-exit-cancel.absolute-position.y, width: recovery-exit-cancel.width, height: recovery-exit-cancel.height };
+    }
+    changed confirm-recovery-exit => {
+        if root.confirm-recovery-exit {
+            root.dismiss-sidebar-menu();
+            recovery-exit-cancel.focus();
+        } else {
+            sidebar-toggle.focus();
+        }
+    }
+    out property <bool> cable-warning-visible: root.devices-ready && root.cable-presence == 3;
     out property <bool> enhancement-hint-visible: root.mode == 0;
     out property <bool> enhancement-available: root.mode == 1;
     out property <bool> enhancement-checked-effective: root.enhancement-available && root.profile != 0;
@@ -800,21 +1012,29 @@ export component AppWindow inherits Window {
     in property <float> input-level: 0;
     in property <float> output-level: 0;
     in property <[LogRow]> logs;
-    in property <string> component-status: "Checking installed audio devices…";
-    in property <string> installed-version: "";
+    in property <int> cable-presence: 0; // checking, active, inactive, absent, unknown
+    in property <string> confirmed-cable-pack: "";
+    property <string> component-status:
+        root.cable-presence == 1 ? (root.english ? "VB-CABLE is ready to use." : "درایور VB-CABLE آماده استفاده است.")
+        : root.cable-presence == 2 ? (root.english ? "Enable the VB-CABLE input in Windows Sound settings." : "ورودی VB-CABLE را در تنظیمات صدای ویندوز فعال کن.")
+        : root.cable-presence == 3 ? (root.english ? "Select Install required components to install VB-CABLE." : "برای نصب VB-CABLE، «نصب وابستگی‌های لازم» را بزن.")
+        : root.cable-presence == 4 ? (root.english ? "VB-CABLE status is unknown." : "وضعیت VB-CABLE مشخص نیست.")
+        : (root.english ? "Checking VB-CABLE…" : "در حال بررسی VB-CABLE…");
+    property <bool> cable-installed: root.cable-presence == 1 || root.cable-presence == 2;
+    property <string> installed-version: root.cable-installed ? (root.confirmed-cable-pack != "" ? (root.english ? "Last confirmed installation · " : "آخرین نصب تاییدشده · ") + root.confirmed-cable-pack : (root.english ? "Package version unknown" : "نسخه بسته مشخص نیست")) : "";
     in property <string> latest-version: "";
-    in property <bool> cable-installed: false;
     in property <bool> update-available: false;
     in property <bool> components-busy: false;
     in property <bool> components-installing: false;
     in property <int> component-check-state: 0; // 0 install/idle, 1 checking, 2 newer, 3 current, 4 unknown, 5 error, 6 absent
     in property <float> download-progress: 0;
-    in property <string> component-message: "";
+    in property <CableInstallStatus> component-install-status: CableInstallStatus.idle;
     in property <string> log-folder: "";
 
     callback startup-changed();
     callback refresh-conflicts();
     callback end-conflict(int);
+    callback run-requested();
     callback toggle-audio();
     callback toggle-pause();
     callback config-changed();
@@ -829,6 +1049,9 @@ export component AppWindow inherits Window {
     callback download-components-again();
     callback check-updates();
     callback check-app-update();
+    callback set-app-update-auto-check(bool);
+    callback dismiss-app-update-notice();
+    callback open-app-update-notice();
     callback open-app-release-notes();
     callback install-app-update();
     callback cancel-app-update();
@@ -838,6 +1061,8 @@ export component AppWindow inherits Window {
     callback open-link(string);
     callback clear-log-view();
     callback exit-app();
+    callback preserve-recovery-exit();
+    callback source-selected();
     public function set-enhancement(on: bool) { if root.enhancement-available { if on { root.profile = clamp(root.last-profile, 1, 7); } else { if root.profile != 0 { root.last-profile = root.profile; } root.profile = 0; } root.config-changed(); } }
     public function choose-profile(index: int) { if root.enhancement-available { root.profile = index; if index != 0 { root.last-profile = index; } root.config-changed(); } }
     public function request-treble-smoothing(on: bool) { if root.treble-available { root.treble-smoothing = on; root.config-changed(); } }
@@ -922,6 +1147,14 @@ export component AppWindow inherits Window {
     input-scope := FocusScope {
         focus-on-tab-navigation: false;
         capture-key-pressed(event) => {
+            if root.confirm-recovery-exit {
+                if event.text == Key.Escape { root.confirm-recovery-exit = false; return accept; }
+                if event.text == Key.Tab || event.text == Key.Backtab {
+                    if recovery-exit-cancel.has-keyboard-focus { recovery-exit-confirm.focus(); }
+                    else { recovery-exit-cancel.focus(); }
+                    return accept;
+                }
+            }
             if root.pending-conflict >= 0 {
                 if event.text == Key.Escape { root.pending-conflict = -1; return accept; }
                 if event.text == Key.Tab || event.text == Key.Backtab { if confirmation-cancel.has-keyboard-focus { confirmation-end.focus(); } else { confirmation-cancel.focus(); } return accept; }
@@ -941,17 +1174,56 @@ export component AppWindow inherits Window {
             Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: @linear-gradient(125deg, #090e2200 0%, #16abbf10 45%, #090e2200 100%); }
         PageSurface { width: parent.width; height: parent.height; active: root.page == 0;
         VerticalLayout { padding: 23px; spacing: 14px;
-            control-strip := Rectangle { height: root.stacked ? 142px : 82px; vertical-stretch: 0; border-radius: 23px; background: Colors.panel; border-width: 1px; border-color: #41567780;
-                FlexboxLayout { padding: 12px; flex-direction: FlexboxLayoutDirection.row; flex-wrap: root.stacked ? wrap : no-wrap; alignment: stretch; spacing: 8px;
-                    playback-device-field := VerticalLayout { layout-order: 0; height: 54px; width: root.stacked ? (parent.width - 32px) / 2 : root.mode == 1 ? max(120px, (parent.width - 356px) * 4 / 13) : max(120px, (parent.width - 348px) * 4 / 9); spacing: 5px;
-                        Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "PLAYBACK DEVICE" : "دستگاه پخش"; color: Colors.muted; font-size: 10px; }
-                        playback-device-combo := ComboBox { reveal-on-focus: false; min-width: 104px; model: root.outputs; compact-closed-label: root.output-unavailable ? (root.english ? "Change output" : "تغییر خروجی") : ""; current-index <=> root.output-index; enabled: root.devices-ready && root.recovery-ready && !root.running && !root.busy; selected(value) => { root.config-changed(); } }
+            control-strip := Rectangle {
+                // Wrapped rows can use the space below adjacent controls without widening their columns.
+                property <length> feedback-width: self.width - 24px;
+                property <length> status-inset: root.stacked && root.mode == 1 && root.run-input-issue != "" && root.run-status != "" ? 48px : 0px;
+                property <length> input-feedback-height: root.mode == 1 ? root.run-input-feedback-height : 0px;
+                property <length> second-row-feedback-height: max(self.input-feedback-height, run-status-text.height);
+                height: root.stacked ? 142px + run-output-feedback.height + self.second-row-feedback-height : 82px + max(run-output-feedback.height, self.second-row-feedback-height);
+                vertical-stretch: 0; border-radius: 23px; background: Colors.panel; border-width: 1px; border-color: #41567780;
+                FlexboxLayout { padding: 12px; flex-direction: root.stacked && Locale.rtl ? FlexboxLayoutDirection.row-reverse : FlexboxLayoutDirection.row; flex-wrap: root.stacked ? wrap : no-wrap; alignment: stretch; spacing: 8px;
+                    playback-device-field := VerticalLayout { layout-order: 0; height: 54px + run-output-feedback.height; width: root.stacked ? (parent.width - 32px) / 2 : root.mode == 1 ? max(120px, (parent.width - 356px) * 4 / 13) : max(120px, (parent.width - 348px) * 4 / 9);
+                        VerticalLayout { height: 54px; spacing: 5px;
+                            Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "PLAYBACK DEVICE" : "دستگاه پخش"; color: Colors.muted; font-size: 10px; }
+                            playback-device-combo := ComboBox {
+                                reveal-on-focus: false; min-width: 104px; model: root.outputs;
+                                compact-closed-label: root.output-unavailable ? (root.english ? "Change output" : "تغییر خروجی") : "";
+                                current-index <=> root.output-index; enabled: root.devices-ready && !root.running && !root.busy;
+                                rejected: root.run-output-issue != "" && root.run-output-error;
+                                accessible-label: root.english ? "Playback device" : "دستگاه پخش";
+                                accessible-description: root.run-output-issue;
+                                selected(value) => { root.config-changed(); }
+                            }
+                        }
+                        Rectangle {
+                            height: run-output-feedback.height;
+                            run-output-feedback := RunIssue {
+                                x: Locale.rtl ? parent.width - self.width : 0px;
+                                width: root.stacked ? control-strip.feedback-width : parent.width;
+                                message: root.run-output-issue; rejected: root.run-output-error;
+                            }
+                        }
                     }
                     processing-mode-field := VerticalLayout { layout-order: root.stacked ? 1 : (Locale.rtl ? -1 : 1); height: 54px; width: root.stacked ? (parent.width - 32px) / 2 : root.mode == 1 ? max(150px, (parent.width - 356px) * 5 / 13) : max(150px, (parent.width - 348px) * 5 / 9); spacing: 5px;
                         Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "PROCESSING MODE" : "حالت پردازش"; color: Colors.muted; font-size: 10px; }
-                        ComboBox { reveal-on-focus: false; min-width: 130px; model: root.english ? ["Windows volume", "Full boost / virtual cable"] : ["صدای ویندوز", "بوست کامل / کابل مجازی"]; current-index <=> root.mode; enabled: root.devices-ready && root.recovery-ready && !root.running && !root.busy; selected(value) => { root.config-changed(); } }
+                        ComboBox { accessible-label: root.english ? "Processing mode" : "حالت پردازش"; reveal-on-focus: false; min-width: 130px; model: root.english ? ["Windows volume", "Full boost / virtual cable"] : ["صدای ویندوز", "بوست کامل / کابل مجازی"]; current-index <=> root.mode; enabled: root.devices-ready && root.recovery-ready && !root.running && !root.busy; selected(value) => { root.config-changed(); } }
                     }
-                    if root.mode == 1: virtual-input-field := VerticalLayout { layout-order: root.stacked ? 2 : (Locale.rtl ? -2 : 2); height: 54px; width: root.stacked ? max(150px, parent.width - 340px) : max(120px, (parent.width - 356px) * 4 / 13); spacing: 5px;
+                    if root.mode == 1: virtual-input-field := VerticalLayout { layout-order: root.stacked ? 2 : (Locale.rtl ? -2 : 2); height: 54px + run-input-feedback.height; width: root.stacked ? max(150px, parent.width - 340px) : max(120px, (parent.width - 356px) * 4 / 13);
+                        property <int> focus-request: root.run-issue-focus-request;
+                        property <int> issue-focus: source-combo.has-keyboard-focus ? 2 : run-input-feedback.action-focused ? 3 : 0;
+                        init => { root.run-input-focus = self.issue-focus; }
+                        changed issue-focus => { root.run-input-focus = self.issue-focus; }
+                        changed focus-request => {
+                            if source-combo.expanded { source-combo.close-menu(); }
+                            if root.run-output-issue != "" && playback-device-combo.enabled && root.outputs.length > 0 {
+                                playback-device-combo.focus();
+                            } else if root.run-input-issue != "" {
+                                if root.run-components-link { run-input-feedback.focus-action(); }
+                                else if source-combo.enabled && root.sources.length > 0 { source-combo.focus(); }
+                            }
+                        }
+                        VerticalLayout { height: 54px; spacing: 5px;
                         // The 18px trigger does not contribute to header height.
                         VirtualInputHeader { context-active: root.mode == 1 && root.page == 0 && !root.compact-menu-open; close-request: root.virtual-input-help-close-request;
                             // Conditional component outputs publish one way;
@@ -977,16 +1249,61 @@ export component AppWindow inherits Window {
                             changed scroll-range => { root.virtual-input-help-scroll-range = self.scroll-range; }
                             changed scroll-offset => { root.virtual-input-help-scroll-offset = self.scroll-offset; }
                         }
-                        ComboBox { init => { root.source-combo-bounds = self.control-bounds; } changed control-bounds => { root.source-combo-bounds = self.control-bounds; } reveal-on-focus: false; min-width: 120px; model: root.sources; current-index <=> root.source-index; enabled: root.devices-ready && root.recovery-ready && !root.running && !root.busy; selected(value) => { root.config-changed(); } }
+                        source-combo := ComboBox {
+                            init => { root.source-combo-bounds = self.control-bounds; }
+                            changed control-bounds => { root.source-combo-bounds = self.control-bounds; }
+                            reveal-on-focus: false; min-width: 120px; model: root.sources;
+                            current-index <=> root.source-index; enabled: root.devices-ready && !root.running && !root.busy;
+                            rejected: root.run-input-issue != "" && root.run-input-error;
+                            accessible-label: root.english ? "Virtual input" : "ورودی مجازی";
+                            accessible-description: root.run-input-issue;
+                            selected(value) => { root.source-selected(); }
+                        }
+                        }
+                        Rectangle {
+                            height: run-input-feedback.height;
+                            run-input-feedback := RunIssue {
+                                init => { root.run-input-feedback-height = self.height; root.run-input-feedback-bounds = self.feedback-bounds; }
+                                changed height => { root.run-input-feedback-height = self.height; }
+                                changed feedback-bounds => { root.run-input-feedback-bounds = self.feedback-bounds; }
+                                changed action-bounds => { root.run-components-action-bounds = self.action-bounds; }
+                                x: Locale.rtl ? parent.width - self.width : 0px;
+                                width: root.stacked && root.run-status == "" ? control-strip.feedback-width : parent.width + control-strip.status-inset;
+                                message: root.run-input-issue; rejected: root.run-input-error;
+                                action-text: root.run-components-link ? (root.english ? "Components" : "افزونه‌ها") : "";
+                                action-label: root.english ? "Open Components to install VB-CABLE" : "باز کردن افزونه‌ها برای نصب VB-CABLE";
+                                action => { root.select-page(1); install-action.focus(); }
+                            }
+                        }
                     }
-                    playback-control-field := VerticalLayout { layout-order: root.stacked ? 3 : (Locale.rtl ? -3 : 3); height: 54px; width: 268px; spacing: 5px;
+                    playback-control-field := VerticalLayout { layout-order: root.stacked ? 3 : (Locale.rtl ? -3 : 3); height: 54px + run-status-text.height; width: 268px;
+                        VerticalLayout { height: 54px; spacing: 5px;
                         Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "PLAYBACK CONTROL" : "کنترل پخش"; color: Colors.muted; font-size: 10px; }
                         FlexboxLayout { flex-direction: FlexboxLayoutDirection.row; flex-wrap: no-wrap; alignment: stretch; spacing: 4px;
-                            Action { reveal-on-focus: false; layout-order: 0; width: 50px; text: root.english ? "Run" : "اجرا"; primary: true; enabled: root.devices-ready && root.recovery-ready && !root.running && !root.busy && !root.components-busy && root.device-refresh-state != 1 && !root.output-unavailable && (root.mode == 0 || !root.source-unavailable); clicked => { root.toggle-audio(); } }
-                            Action { reveal-on-focus: false; layout-order: root.stacked ? 1 : (Locale.rtl ? -1 : 1); width: 50px; text: root.english ? "Stop" : "توقف"; enabled: root.running && !root.busy; clicked => { root.toggle-audio(); } }
+                            run-action := Action {
+                                reveal-on-focus: false; layout-order: 0; width: 50px;
+                                text: root.english ? "Run" : "اجرا"; primary: true; accent-fill: true;
+                                enabled: root.can-request-run; accessible-description: root.run-status;
+                                clicked => { root.run-requested(); }
+                            }
+                            stop-action := Action { reveal-on-focus: false; layout-order: root.stacked ? 1 : (Locale.rtl ? -1 : 1); width: 50px; text: root.english ? "Stop" : "توقف"; enabled: root.running && !root.busy; clicked => { root.toggle-audio(); } }
                             Action { reveal-on-focus: false; layout-order: root.stacked ? 2 : (Locale.rtl ? -2 : 2); width: 58px; text: root.paused ? (root.english ? "Resume" : "ادامه") : (root.english ? "Pause" : "مکث"); enabled: root.running && !root.busy; clicked => { root.toggle-pause(); } }
                             Rectangle { layout-order: root.stacked ? 3 : (Locale.rtl ? -3 : 3); width: 98px; border-radius: 13px; border-width: 1px; border-color: #345571; background: #0c1b32;
                                 Text { width: parent.width; height: parent.height; text: root.running && !root.paused ? (root.english ? "● Active" : "● فعال") : (root.english ? "○ Standby" : "○ آماده‌به‌کار"); color: root.running && !root.paused ? #77e1df : Colors.muted; horizontal-alignment: center; vertical-alignment: center; font-size: 10px; }
+                            }
+                        }
+                        }
+                        Rectangle {
+                            height: run-status-text.height;
+                            run-status-text := Text {
+                                property <length> refresh-width: control-strip.status-inset > 0px ? 32px : 0px;
+                                x: Locale.rtl ? -self.refresh-width : control-strip.status-inset;
+                                width: parent.width - control-strip.status-inset + self.refresh-width;
+                                height: root.run-status == "" ? 0px : self.preferred-height + 5px;
+                                visible: root.run-status != "";
+                                text: root.run-status; color: Colors.text; font-size: 12px; wrap: word-wrap;
+                                horizontal-alignment: Locale.rtl ? right : left; vertical-alignment: bottom;
+                                accessible-role: text; accessible-label: root.run-status;
                             }
                         }
                     }
@@ -998,10 +1315,32 @@ export component AppWindow inherits Window {
                                 message: root.english ? "Refresh updates the device list; it does not reconnect active audio.\n\n1. Press Stop, even if processing is paused.\n2. Connect your headphones, then press Refresh.\n3. Select the playback device and, if needed, the virtual input. Press Run." + (root.mode == 1 ? "\n\nIn Full boost mode, if audio is playing but the graph stays flat, check the virtual input and audio routing. A flat graph during silence is normal.\n\nSystem default is resolved when you press Run; it does not follow later Windows device changes." : "") : "این دکمه فهرست دستگاه‌ها را تازه می‌کند؛ اتصال صوتی فعال را دوباره برقرار نمی‌کند.\n\n۱. حتی در حالت مکث، ابتدا توقف را بزن.\n۲. هدفون را وصل کن، سپس به‌روزرسانی را بزن.\n۳. دستگاه پخش و در صورت نیاز ورودی مجازی را انتخاب کن؛ سپس اجرا را بزن." + (root.mode == 1 ? "\n\nدر حالت بوست کامل، اگر صدا در حال پخش است اما نمودار حرکت نمی‌کند، ورودی مجازی و مسیر صدا را بررسی کن. ثابت‌بودن نمودار هنگام سکوت عادی است.\n\n«خروجی پیش‌فرض ویندوز» هنگام اجرا مشخص می‌شود؛ تغییر بعدی دستگاه در ویندوز را دنبال نمی‌کند." : "");
                             }
                         }
-                        device-refresh-action := Action { reveal-on-focus: false; width: 32px; text: ""; accessible-label: root.english ? "Refresh devices" : "به‌روزرسانی دستگاه‌ها"; enabled: !root.running && !root.busy && !root.components-busy && root.device-refresh-state != 1; clicked => { root.refresh-devices(); }
-                            Image { source: @image-url("../assets/refresh.svg"); width: 17px; height: 17px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2; }
+                        device-refresh-action := Action { reveal-on-focus: false; width: 32px; text: "";
+                            accessible-label: root.scan-label;
+                            accessible-description: root.scanning || root.run-checking ? root.scan-label : root.device-refresh-state >= 3 ? root.device-notice-text : root.inventory-message;
+                            enabled: !root.scanning && !root.running && !root.busy && !root.recovering-audio && !root.components-busy && root.device-refresh-state != 1; clicked => { root.refresh-devices(); }
+                            Image {
+                                source: (root.scanning || root.run-checking) && root.refresh-frames.length > 0
+                                    ? root.refresh-frames[floor(root.refresh-angle / 360deg * root.refresh-frames.length)]
+                                    : @image-url("../assets/refresh.svg");
+                                width: 17px; height: 17px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                            }
                         }
                     }
+                }
+            }
+            if root.can-replace-route && !root.recovery-ready && !root.recovering-audio: VerticalLayout {
+                spacing: 5px;
+                Text { text: root.recovery-detail; color: Colors.text; font-size: 13px; wrap: word-wrap; horizontal-alignment: Locale.rtl ? right : left; }
+                HorizontalLayout { spacing: 8px;
+                    ComboBox { model: root.recovery-targets; current-index <=> root.recovery-index; enabled: root.devices-ready && !root.busy;
+                        accessible-label: root.english ? "Replacement for unresolved playback roles" : "مقصد جایگزین برای نقش‌های پخش حل‌نشده"; }
+                    Action { width: 190px; text: root.english ? "Use for unresolved roles" : "اعمال برای نقش‌های حل‌نشده";
+                        property <ControlBounds> bounds: {x: self.absolute-position.x, y: self.absolute-position.y, width: self.width, height: self.height};
+                        changed bounds => { root.recovery-action-bounds = self.bounds; }
+                        accessible-description: root.recovery-detail;
+                        enabled: root.devices-ready && !root.busy && root.recovery-index > 0;
+                        clicked => { root.replace-route(); } }
                 }
             }
             sound-scroll := ScrollView { vertical-stretch: 1; content-width: self.visible-width;
@@ -1114,7 +1453,18 @@ export component AppWindow inherits Window {
                             VerticalLayout { layout-order: Locale.rtl ? -2 : 2; width: 165px; spacing: 6px; alignment: start;
                                 FlexboxLayout { height: 18px; flex-direction: FlexboxLayoutDirection.row; flex-wrap: no-wrap; alignment: Locale.rtl ? end : start; spacing: 4px;
                                     Text { layout-order: Locale.rtl ? 1 : 0; text: root.english ? "AUDIO ROUTING" : "هدایت صدا"; color: Colors.muted; font-size: 10px; vertical-alignment: center; }
-                                    routing-help := HelpButton { layout-order: Locale.rtl ? 0 : 1; expanded-help: true; help-width: 330px; help-height: 220px; title: root.english ? "Automatic routing" : "هدایت خودکار"; message: root.mode == 1 ? (root.english ? "Run sends Windows default sound through the selected virtual cable to your playback device. Stop returns Windows sound to speakers or headphones.\n\nOff: Windows defaults stay unchanged.\n\nApps with their own output settings may use a different route." : "با اجرا، صدای پیش‌فرض ویندوز از کابل مجازی انتخاب‌شده به دستگاه پخش می‌رسد. با توقف، صدای ویندوز به بلندگو یا هدفون برمی‌گردد.\n\nخاموش: پیش‌فرض‌های ویندوز تغییر نمی‌کنند.\n\nبرنامه‌هایی که خروجی جداگانه دارند ممکن است مسیر دیگری داشته باشند.") : (root.english ? "If Windows uses the selected virtual cable, Run switches that sound to your playback device. This change stays after Stop.\n\nOff: Windows defaults stay unchanged.\n\nApps with their own output settings may use a different route." : "اگر ویندوز از کابل مجازی انتخاب‌شده استفاده کند، با اجرا آن صدا به دستگاه پخش هدایت می‌شود. این تغییر پس از توقف باقی می‌ماند.\n\nخاموش: پیش‌فرض‌های ویندوز تغییر نمی‌کنند.\n\nبرنامه‌هایی که خروجی جداگانه دارند ممکن است مسیر دیگری داشته باشند."); label: root.english ? "Explain audio routing" : "توضیح هدایت صدا"; }
+                                    routing-help := HelpButton {
+                                        layout-order: Locale.rtl ? 0 : 1;
+                                        expanded-help: true; help-width: 330px; help-height: 240px;
+                                        title: root.english ? "Automatic routing" : "هدایت خودکار";
+                                        message: root.mode == 1 ? (root.english ?
+                                            "Run routes Windows general and multimedia playback through the selected VB-CABLE input to your playback device. Stop restores managed defaults where possible. Pending recovery is saved for the next launch.\n\nSet call and app-specific outputs in Windows. When routing is off, select all defaults there." :
+                                            "با اجرا، صدای عمومی و چندرسانه‌ای ویندوز از ورودی انتخاب‌شدهٔ VB-CABLE به دستگاه پخش می‌رسد. توقف، پیش‌فرض‌های تحت مدیریت برنامه را در صورت امکان برمی‌گرداند. بازیابی معوق برای اجرای بعد ذخیره می‌شود.\n\nخروجی تماس و خروجی اختصاصی برنامه‌ها را در ویندوز انتخاب کنید. با هدایت خاموش، همهٔ پیش‌فرض‌ها را همان‌جا تنظیم کنید.") :
+                                            (root.english ?
+                                            "If Windows uses the selected virtual cable, Run switches those default roles to your playback device. This change stays after Stop.\n\nWhen routing is off, select defaults in Windows Sound settings. Apps can also use their own output settings." :
+                                            "اگر ویندوز از کابل مجازی انتخاب‌شده استفاده کند، با اجرا نقش‌های پیش‌فرض همان کابل به دستگاه پخش منتقل می‌شوند. این تغییر پس از توقف باقی می‌ماند.\n\nبا هدایت خاموش، پیش‌فرض‌ها را در تنظیمات صدای ویندوز انتخاب کنید. برنامه‌ها می‌توانند خروجی اختصاصی داشته باشند.");
+                                        label: root.english ? "Explain audio routing" : "توضیح هدایت صدا";
+                                    }
                                 }
                                 Toggle { text: root.english ? "Automatic" : "خودکار"; checked <=> root.auto-route; enabled: !root.running && !root.busy; toggled => { root.config-changed(); } }
                                 Text { horizontal-alignment: Locale.rtl ? right : left; text: root.mode == 1 ? (root.english ? "Returns to playback devices on Stop" : "بازگشت به دستگاه پخش با توقف") : (root.english ? "Playback output stays after Stop" : "حفظ خروجی پخش پس از توقف"); color: #8399b8; font-size: 9px; height: 12px; }
@@ -1149,7 +1499,7 @@ export component AppWindow inherits Window {
                 VerticalLayout { padding: 23px; spacing: 15px;
                     FlexboxLayout { flex-direction: FlexboxLayoutDirection.row; flex-wrap: root.stacked ? wrap : no-wrap; alignment: stretch;
                         VerticalLayout { layout-order: Locale.rtl ? 0 : 0; horizontal-stretch: 1; spacing: 7px; Text { horizontal-alignment: Locale.rtl ? right : left; text: "VB-CABLE"; color: Colors.text; font-size: 21px; font-weight: 750; } Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "Virtual audio driver · required for full boost" : "درایور صوتی مجازی · مورد نیاز بوست کامل"; color: Colors.muted; wrap: word-wrap; } }
-                        Text { layout-order: Locale.rtl ? -1 : 1; horizontal-stretch: 1; text: root.cable-installed ? "● INSTALLED" : "○ NOT INSTALLED"; color: root.cable-installed ? #78d5a6 : #ffb074; horizontal-alignment: Locale.rtl ? left : right; vertical-alignment: center; font-size: 11px; }
+                        Text { layout-order: Locale.rtl ? -1 : 1; horizontal-stretch: 1; text: root.cable-presence == 1 ? (root.english ? "Active" : "فعال") : root.cable-presence == 2 ? (root.english ? "Inactive" : "غیرفعال") : root.cable-presence == 3 ? (root.english ? "Not detected" : "شناسایی نشد") : root.cable-presence == 4 ? (root.english ? "Unknown" : "نامشخص") : (root.english ? "Checking…" : "در حال بررسی…"); color: root.cable-presence == 1 ? #78d5a6 : Colors.muted; horizontal-alignment: Locale.rtl ? left : right; vertical-alignment: center; font-size: 11px; }
                     }
                     Text { horizontal-alignment: Locale.rtl ? right : left; text: root.component-status; color: Colors.muted; wrap: word-wrap; }
                     FlexboxLayout { flex-direction: FlexboxLayoutDirection.row; flex-wrap: root.stacked ? wrap : no-wrap; alignment: stretch; Text { layout-order: Locale.rtl ? 0 : 0; horizontal-stretch: 1; horizontal-alignment: Locale.rtl ? right : left; text: root.installed-version; color: #c6d6ed; font-size: 11px; } Text { layout-order: Locale.rtl ? -1 : 1; horizontal-stretch: 1; text: root.latest-version; color: #c6d6ed; font-size: 11px; horizontal-alignment: Locale.rtl ? left : right; } }
@@ -1178,26 +1528,44 @@ export component AppWindow inherits Window {
         PageSurface { width: parent.width; height: parent.height; active: root.page == 2; VerticalLayout {
             padding: 26px; spacing: 17px;
             FlexboxLayout { width: body-host.width - 52px; flex-direction: root.log-header-stacked ? FlexboxLayoutDirection.column : FlexboxLayoutDirection.row; flex-wrap: no-wrap; alignment: stretch; spacing: 18px; vertical-stretch: 0;
-                log-heading := VerticalLayout { layout-order: 0; width: root.log-header-stacked ? body-host.width - 52px : body-host.width - 438px; horizontal-stretch: 0; vertical-stretch: 0; spacing: 5px; Text { horizontal-alignment: Locale.rtl ? right : left; text: "Activity log"; color: Colors.text; font-size: 24px; font-weight: 750; } Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "Audio events, installation progress and errors." : "رویدادهای صدا، مراحل نصب و خطاها"; color: Colors.muted; wrap: word-wrap; } }
-                log-actions := Rectangle { layout-order: root.log-header-stacked ? 1 : (Locale.rtl ? -1 : 1); width: 368px; height: 36px; vertical-stretch: 0; background: transparent;
-                    FlexboxLayout { flex-direction: FlexboxLayoutDirection.row; flex-wrap: no-wrap; alignment: stretch; spacing: 8px;
-                        Toggle { layout-order: Locale.rtl ? 2 : 0; compact: true; width: 95px; text: "Debug"; checked <=> root.debug-log; toggled => { root.config-changed(); } }
-                        log-file-action := Action { layout-order: 1; width: 128px; text: root.english ? "Open log file" : "باز کردن لاگ"; clicked => { root.open-log-file(); } }
-                        Action { layout-order: Locale.rtl ? 0 : 2; width: 129px; text: root.english ? "Log folder" : "پوشهٔ لاگ"; clicked => { root.open-log-folder(); } }
+                log-heading := VerticalLayout { layout-order: 0; width: body-host.width - 52px - (root.log-header-stacked ? 0px : root.log-actions-width + 18px); horizontal-stretch: 0; vertical-stretch: 0; spacing: 5px; Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "Activity log" : root.log-label; color: Colors.text; font-size: 24px; font-weight: 750; } Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "Audio events, installation progress and errors." : "رویدادهای صدا، مراحل نصب و خطاها"; color: Colors.muted; wrap: word-wrap; } }
+                log-actions := Rectangle { layout-order: root.log-header-stacked ? 1 : (Locale.rtl ? -1 : 1); width: root.log-header-stacked ? parent.width : root.log-actions-width; height: 36px; vertical-stretch: 0; background: transparent;
+                    FlexboxLayout { width: root.log-actions-width; height: parent.height; x: Locale.rtl ? parent.width - self.width : 0px;
+                        flex-direction: FlexboxLayoutDirection.row; flex-wrap: no-wrap; alignment: stretch; spacing: 8px;
+                        Toggle { layout-order: Locale.rtl ? 2 : 0; compact: true; width: root.log-debug-width; text: root.english ? "Debug" : "اشکال‌زدایی"; checked <=> root.debug-log; toggled => { root.config-changed(); } }
+                        log-file-action := Action { layout-order: 1; width: 128px; text: root.english ? "Open log file" : "باز کردن فایل گزارش"; clicked => { root.open-log-file(); } }
+                        Action { layout-order: Locale.rtl ? 0 : 2; width: 129px; text: root.english ? "Log folder" : "پوشه گزارش"; clicked => { root.open-log-folder(); } }
                     }
                 }
             }
             Rectangle {
                 border-radius: 24px; background: #09132b; border-width: 1px; border-color: Colors.border;
                 VerticalLayout { spacing: 0px;
-                    Rectangle { height: 38px; border-top-left-radius: 24px; border-top-right-radius: 24px; background: Colors.raised; FlexboxLayout { flex-direction: FlexboxLayoutDirection.row; flex-wrap: no-wrap; alignment: stretch; padding-left: 14px; padding-right: 14px; Text { layout-order: Locale.rtl ? 0 : 0; horizontal-alignment: Locale.rtl ? right : left; vertical-alignment: center; height: 38px; text: "TIME"; width: 90px; color: Colors.muted; font-size: 10px; } Text { layout-order: Locale.rtl ? -1 : 1; horizontal-alignment: Locale.rtl ? right : left; vertical-alignment: center; height: 38px; text: "LEVEL"; width: 58px; color: Colors.muted; font-size: 10px; } Text { layout-order: Locale.rtl ? -2 : 2; horizontal-stretch: 1; horizontal-alignment: Locale.rtl ? right : left; vertical-alignment: center; height: 38px; text: "EVENT"; color: Colors.muted; font-size: 10px; } } }
+                    Rectangle { height: 38px; border-top-left-radius: 24px; border-top-right-radius: 24px; background: Colors.raised;
+                        FlexboxLayout { flex-direction: FlexboxLayoutDirection.row; flex-wrap: no-wrap; alignment: stretch; padding-left: 14px; padding-right: 14px;
+                            Text { layout-order: 0; horizontal-alignment: Locale.rtl ? right : left; vertical-alignment: center; height: 38px; text: root.english ? "TIME" : "زمان"; width: 90px; color: Colors.muted; font-size: 10px; }
+                            Text { layout-order: Locale.rtl ? -1 : 1; horizontal-alignment: Locale.rtl ? right : left; vertical-alignment: center; height: 38px; text: root.english ? "LEVEL" : "سطح"; width: root.log-level-width + 8px; color: Colors.muted; font-size: 10px; }
+                            Text { layout-order: Locale.rtl ? -2 : 2; horizontal-stretch: 1; horizontal-alignment: Locale.rtl ? right : left; vertical-alignment: center; height: 38px; text: root.english ? "EVENT" : "رویداد"; color: Colors.muted; font-size: 10px; }
+                        }
+                    }
                     ScrollView {
                         VerticalLayout { padding: 9px; spacing: 3px; alignment: start;
                             for row in root.logs: Rectangle {
                                 min-height: 36px; vertical-stretch: 0; background: row.level == "ERROR" ? #32233d : transparent; border-radius: 8px;
                                 FlexboxLayout { flex-direction: FlexboxLayoutDirection.row; flex-wrap: no-wrap; alignment: stretch; padding: 7px; spacing: 11px;
                                     Text { layout-order: Locale.rtl ? 0 : 0; horizontal-alignment: Locale.rtl ? right : left; text: row.time; color: Colors.muted; width: 79px; font-size: 11px; vertical-alignment: top; }
-                                    Text { layout-order: Locale.rtl ? -1 : 1; horizontal-alignment: Locale.rtl ? right : left; text: row.level; color: row.level == "ERROR" ? #ff6e83 : row.level == "WARN" ? #ffb074 : #81d4ab; width: 50px; font-size: 10px; vertical-alignment: top; }
+                                    Text {
+                                        layout-order: Locale.rtl ? -1 : 1; horizontal-alignment: Locale.rtl ? right : left;
+                                        text: root.english ? row.level
+                                            : row.level == "ERROR" ? "خطا"
+                                            : row.level == "WARN" ? "هشدار"
+                                            : row.level == "INFO" ? "اطلاعات"
+                                            : row.level == "DEBUG" ? "اشکال‌زدایی"
+                                            : row.level == "TRACE" ? "ردیابی"
+                                            : row.level;
+                                        color: row.level == "ERROR" ? #ff6e83 : row.level == "WARN" ? #ffb074 : #81d4ab;
+                                        width: root.log-level-width; font-size: 10px; vertical-alignment: top;
+                                    }
                                     Text { layout-order: Locale.rtl ? -2 : 2; horizontal-stretch: 1; horizontal-alignment: Locale.rtl ? right : left; text: row.message; color: #d3e0f2; font-size: 11px; wrap: word-wrap; }
                                 }
                             }
@@ -1207,7 +1575,7 @@ export component AppWindow inherits Window {
             }
             FlexboxLayout { flex-direction: FlexboxLayoutDirection.row; flex-wrap: no-wrap; alignment: stretch; height: 39px;
                 Text { layout-order: Locale.rtl ? 0 : 0; horizontal-stretch: 1; horizontal-alignment: Locale.rtl ? right : left; text: root.log-folder; color: Colors.muted; font-size: 10px; overflow: elide; vertical-alignment: center; }
-                Action { layout-order: Locale.rtl ? -1 : 1; text: root.english ? "Clear this view" : "پاک کردن این نما"; width: 143px; clicked => { root.clear-log-view(); } }
+                Action { layout-order: Locale.rtl ? -1 : 1; text: root.english ? "Clear this view" : "پاک کردن نمای گزارش"; width: 143px; clicked => { root.clear-log-view(); } }
             }
         } }
 
@@ -1296,38 +1664,52 @@ export component AppWindow inherits Window {
                 Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "Checks running FxSound, Voicemeeter, Peace, Sonar, Nahimic, Razer, Dolby and DTS apps. Drivers or services may remain active after their app closes. Music players alone are not conflicts." : "برنامه‌های فعال FxSound، Voicemeeter، Peace، Sonar، Nahimic، Razer، Dolby و DTS بررسی می‌شوند. درایور یا سرویس ممکن است پس از بستن برنامه فعال بماند. پخش‌کنندهٔ موسیقی به‌تنهایی تداخل محسوب نمی‌شود."; color: Colors.muted; font-size: 11px; wrap: word-wrap; }
             }
         }
-        PageSurface { width: parent.width; height: parent.height; active: root.page == 6;
+        PageSurface { width: parent.width; height: parent.height; active: root.page == 6; visible: self.active || self.opacity > 0.001;
             about-scroll := ScrollView { content-width: self.visible-width; VerticalLayout { alignment: start; padding: 28px; spacing: 20px;
                 Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "About MAXI SOUNDSET" : "درباره MAXI SOUNDSET"; color: Colors.text; font-size: 28px; font-weight: 800; }
-                Rectangle { height: 156px + update-controls.height; vertical-stretch: 0; border-radius: 24px; background: Colors.panel; border-width: 1px; border-color: Colors.border;
-                    VerticalLayout { padding: 16px; spacing: 6px; alignment: start;
-                        Text { height: 23px; horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "Software updates" : "به‌روزرسانی نرم‌افزار"; color: Colors.text; font-size: 16px; font-weight: 700; }
-                        Text { height: 38px; horizontal-alignment: Locale.rtl ? right : left; vertical-alignment: center; wrap: word-wrap; font-size: 12px;
+                update-card := Rectangle { height: update-layout.preferred-height; vertical-stretch: 0; border-radius: 24px; background: Colors.panel; border-width: 1px; border-color: Colors.border;
+                    update-layout := VerticalLayout { padding: 16px; spacing: 6px; alignment: start;
+                        update-heading := FocusScope {
+                            height: 23px; focus-on-tab-navigation: false;
+                            accessible-role: text; accessible-label: heading-text.text;
+                            heading-text := Text {
+                                width: parent.width; height: parent.height; accessible-role: none;
+                                horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "Software updates" : "به‌روزرسانی نرم‌افزار"; color: Colors.text; font-size: 16px; font-weight: 700;
+                            }
+                        }
+                        Text { horizontal-alignment: Locale.rtl ? right : left; text: (root.english ? "Installed version: " : "نسخه نصب‌شده: ") + root.version-label; color: Colors.text; font-size: 12px; wrap: word-wrap; }
+                        if root.app-update-installable && root.app-latest-version != "" && (root.app-update-state != 3 || root.app-update-cancelling): Text {
+                            horizontal-alignment: Locale.rtl ? right : left; text: (root.english ? "Selected for installation: " : "نسخه انتخاب‌شده برای نصب: ") + root.app-latest-version; color: Colors.text; font-size: 12px; wrap: word-wrap;
+                        }
+                        if root.app-update-notice-version != "" && (!root.app-update-installable || root.app-latest-version != root.app-update-notice-version): Text {
+                            horizontal-alignment: Locale.rtl ? right : left; text: (root.english ? "Available version: " : "نسخه موجود: ") + root.app-update-notice-version; color: #ffbf88; font-size: 12px; wrap: word-wrap;
+                        }
+                        Text { min-height: 38px; horizontal-alignment: Locale.rtl ? right : left; vertical-alignment: center; wrap: word-wrap; font-size: 12px;
                             color: root.app-update-state == 4 || root.app-update-state == 11 ? #ef9a9a : root.app-update-state == 3 ? #ffbf88 : Colors.muted;
                             text: root.app-update-cancelling ? (root.english ? "Cancelling; waiting for the current network request to stop…" : "در حال لغو؛ منتظر پایان درخواست جاری شبکه…")
                                 : root.app-update-state == 1 ? (root.english ? "Checking stable releases…" : "در حال بررسی نسخه‌های پایدار…")
-                                : root.app-update-state == 2 ? ((root.english ? "No newer stable version. Latest release: " : "نسخهٔ پایدار جدیدتری موجود نیست. آخرین انتشار: ") + root.app-latest-version)
-                                : root.app-update-state == 3 ? ((root.english ? "New stable version: " : "نسخهٔ پایدار جدید: ") + root.app-latest-version)
+                                : root.app-update-state == 2 ? ((root.english ? "No newer stable version. Latest release: " : "نسخه پایدار جدیدتری موجود نیست. آخرین انتشار: ") + root.app-latest-version)
+                                : root.app-update-state == 3 ? ((root.english ? "New stable version: " : "نسخه پایدار جدید: ") + root.app-latest-version)
                                 : root.app-update-state == 5 ? ((root.english ? "Downloading: " : "در حال دریافت: ") + round(root.app-update-progress * 100) + (root.english ? "%" : "٪"))
                                 : root.app-update-state == 6 ? (root.english ? "Verifying the downloaded installer…" : "در حال بررسی اعتبار فایل نصب…")
                                 : root.app-update-state == 7 ? (root.english ? "Preparing the update and restoring audio before exit…" : "در حال آماده‌سازی به‌روزرسانی و بازیابی صدا پیش از خروج…")
                                 : root.app-update-state == 8 ? (root.english ? "Download cancelled. You can try again." : "دریافت لغو شد؛ امکان تلاش دوباره وجود دارد.")
                                 : root.app-update-state == 9 ? ((root.english ? "Update installed successfully: " : "به‌روزرسانی با موفقیت نصب شد: ") + root.app-version)
-                                : root.app-update-state == 10 ? (root.english ? "Update failed. The previous version was restored." : "به‌روزرسانی ناموفق بود؛ نسخهٔ پیشین بازیابی شد.")
-                                : root.app-update-state == 11 ? (root.english ? "Recovery needs attention. Backups were kept; open the log for their location." : "بازیابی نیازمند بررسی است؛ نسخهٔ پشتیبان حفظ شد. مسیر آن در گزارش آمده است.")
+                                : root.app-update-state == 10 ? (root.english ? "Update failed. The previous version was restored." : "به‌روزرسانی ناموفق بود؛ نسخه پیشین بازیابی شد.")
+                                : root.app-update-state == 11 ? (root.english ? "Recovery needs attention. Backups were kept; open the log for their location." : "بازیابی نیازمند بررسی است؛ نسخه پشتیبان حفظ شد. مسیر آن در گزارش آمده است.")
                                 : root.app-update-state == 4 ? (root.app-update-error-kind == 1 ? (root.english ? "Network request failed. Check the connection and retry." : "درخواست شبکه ناموفق بود؛ اتصال را بررسی کنید و دوباره تلاش کنید.")
-                                    : root.app-update-error-kind == 2 ? (root.english ? "Release information could not be verified. Retry the check." : "اطلاعات انتشار تأیید نشد؛ بررسی نسخه را دوباره انجام دهید.")
+                                    : root.app-update-error-kind == 2 ? (root.english ? "Release information could not be verified. Retry the check." : "اعتبار اطلاعات انتشار مشخص نشد؛ نسخه را دوباره بررسی کنید.")
                                     : root.app-update-error-kind == 3 ? (root.english ? "The new release has no valid Windows installer. Retry after its assets are corrected." : "انتشار جدید فایل نصب معتبر ویندوز ندارد؛ پس از اصلاح فایل‌های انتشار دوباره بررسی کنید.")
                                     : root.app-update-error-kind == 4 ? (root.english ? "The download is incomplete or invalid. It was not run; download it again." : "فایل دریافت‌شده ناقص یا نامعتبر است؛ اجرا نشد. آن را دوباره دریافت کنید.")
                                     : root.app-update-error-kind == 5 ? (root.english ? "This app does not match the registered installation. Run it from its installed location." : "این برنامه با نصب ثبت‌شده مطابقت ندارد؛ آن را از مسیر نصب‌شده اجرا کنید.")
                                     : root.app-update-error-kind == 7 ? (root.english ? "Audio recovery or safe exit is incomplete. Stop audio, exit safely, and retry." : "بازیابی صدا یا خروج امن کامل نشده است؛ صدا را متوقف کنید، خروج امن انجام دهید و دوباره تلاش کنید.")
-                                    : (root.english ? "The update could not continue. Open the log for details and retry." : "ادامهٔ به‌روزرسانی ممکن نشد؛ جزئیات را در گزارش ببینید و دوباره تلاش کنید."))
-                                : (root.english ? "Check for a newer stable version; installation starts only when you choose Install." : "نسخهٔ پایدار جدید را بررسی کنید؛ نصب فقط با انتخاب گزینهٔ نصب آغاز می‌شود.");
+                                    : (root.english ? "The update could not continue. Open the log for details and retry." : "ادامه به‌روزرسانی ممکن نشد؛ شرح خطا را در گزارش ببینید و دوباره تلاش کنید."))
+                                : (root.english ? "Check for a newer stable version; installation starts only when you choose Install." : "نسخه پایدار جدید را بررسی کنید؛ نصب فقط با انتخاب گزینه نصب آغاز می‌شود.");
                         }
-                        Rectangle { height: 4px; vertical-stretch: 0; background: Colors.border; border-radius: 2px;
-                            Rectangle { width: parent.width * clamp(root.app-update-progress, 0, 1); background: Colors.accent; border-radius: 2px; }
+                        if root.app-update-state == 5 || root.app-update-state == 6: Rectangle { height: 4px; vertical-stretch: 0; background: Colors.border; border-radius: 2px;
+                            Rectangle { width: parent.width * clamp(root.app-update-progress, 0, 1); height: parent.height; x: Locale.rtl ? parent.width - self.width : 0px; background: Colors.accent; border-radius: 2px; }
                         }
-                        Text { height: 30px; horizontal-alignment: Locale.rtl ? right : left; wrap: word-wrap; font-size: 11px; color: Colors.muted; text: root.english ? "Updates use the existing installation folder and preserve your data and settings." : "به‌روزرسانی در مسیر نصب فعلی انجام می‌شود و داده‌ها و تنظیمات حفظ می‌شوند."; }
+                        Text { min-height: 30px; horizontal-alignment: Locale.rtl ? right : left; wrap: word-wrap; font-size: 11px; color: Colors.muted; text: root.english ? "Updates use the existing installation folder and preserve your data and settings." : "به‌روزرسانی در مسیر نصب فعلی انجام می‌شود و داده‌ها و تنظیمات حفظ می‌شوند."; }
                         update-controls := Rectangle {
                             property <length> install-offset: self.width >= 280px ? 156px : 0px;
                             property <length> install-top: self.width >= 280px ? 0px : 44px;
@@ -1343,15 +1725,37 @@ export component AppWindow inherits Window {
                             update-log := Action { width: 88px; height: 36px; x: Locale.rtl ? parent.width - self.width - update-controls.log-offset : update-controls.log-offset; y: update-controls.log-top;
                                 visible: (root.app-update-working && root.app-update-state != 7) || root.app-update-state == 4 || root.app-update-state == 11;
                                 enabled: !root.app-update-cancelling;
-                                text: root.app-update-working ? (root.english ? "Cancel" : "لغو") : (root.english ? "View log" : "مشاهدهٔ گزارش");
+                                text: root.app-update-working ? (root.english ? "Cancel" : "لغو") : (root.english ? "View log" : "مشاهده گزارش");
                                 clicked => { if root.app-update-working { root.cancel-app-update(); } else { root.open-log-file(); } }
                             }
                             Action { width: 140px; height: 36px;
                                 x: Locale.rtl ? parent.width - self.width - update-controls.notes-offset : update-controls.notes-offset;
                                 y: update-controls.notes-top;
                                 enabled: root.app-release-notes-ready;
-                                text: root.english ? "Release notes" : "یادداشت انتشار";
+                                text: root.english ? "Release notes" : "تغییرات نسخه";
                                 clicked => { root.open-app-release-notes(); }
+                            }
+                        }
+                        update-preferences := Rectangle {
+                            property <bool> show-dismiss: root.app-update-notice-version != "";
+                            property <bool> stacked: self.show-dismiss && self.width < 450px;
+                            height: self.stacked ? 80px : 36px; vertical-stretch: 0; background: transparent;
+                            auto-check-update := Toggle {
+                                width: parent.show-dismiss && !parent.stacked ? parent.width - dismiss-update-notice.width - 8px : parent.width;
+                                height: 36px; x: Locale.rtl ? parent.width - self.width : 0px; y: 0px;
+                                text: root.english ? "Check for updates automatically" : "بررسی خودکار به‌روزرسانی";
+                                checked <=> root.app-update-auto-check;
+                                toggled => { root.set-app-update-auto-check(self.checked); }
+                            }
+                            dismiss-update-notice := Action {
+                                width: min(208px, parent.width); height: 36px; y: parent.stacked ? 44px : 0px;
+                                x: parent.stacked ? (Locale.rtl ? parent.width - self.width : 0px) : (Locale.rtl ? 0px : parent.width - self.width);
+                                visible: parent.show-dismiss;
+                                text: root.english ? "Don’t remind me for this version" : "برای این نسخه یادآوری نکن";
+                                clicked => {
+                                    if self.has-keyboard-focus { auto-check-update.focus(); }
+                                    root.dismiss-app-update-notice();
+                                }
                             }
                         }
                     }
@@ -1369,7 +1773,7 @@ export component AppWindow inherits Window {
                                 Action { layout-order: Locale.rtl ? 0 : 2; width: 136px; text: root.english ? "View licenses" : "مشاهده مجوزها"; clicked => { root.open-licenses(); } }
                             }
                         }
-                        about-rights := Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "MAXI SOUNDSET is licensed under GNU GPL v3. Third-party notices are included in the app folder; the interface uses the Slint Royalty-free License." : "نرم‌افزار MAXI SOUNDSET تحت مجوز GNU GPL v3 منتشر می‌شود. اطلاعیه‌های اجزای ثالث در پوشهٔ برنامه قرار دارند و رابط کاربری از مجوز Slint Royalty-free استفاده می‌کند."; color: Colors.muted; font-size: 11px; wrap: word-wrap; }
+                        about-rights := Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "MAXI SOUNDSET is licensed under GNU GPL v3. Third-party notices are included in the app folder; Slint is used under GNU GPL v3." : "نرم‌افزار MAXI SOUNDSET تحت مجوز GNU GPL v3 منتشر می‌شود. اطلاعیه‌های اجزای ثالث در پوشهٔ برنامه قرار دارند و مجوز استفاده از Slint نیز GNU GPL v3 است."; color: Colors.muted; font-size: 11px; wrap: word-wrap; }
                     }
                 }
                 about-tech := Rectangle { height: 190px; vertical-stretch: 0; border-radius: 24px; background: Colors.panel; border-width: 1px; border-color: Colors.border;
@@ -1405,7 +1809,9 @@ export component AppWindow inherits Window {
                 FlexboxLayout { flex-direction: FlexboxLayoutDirection.row; flex-wrap: no-wrap; alignment: (root.sidebar-open || root.compact-menu-presented) ? stretch : center; height: 43px; spacing: (root.sidebar-open || root.compact-menu-presented) ? 10px : 0px;
 
                     if (root.sidebar-open || root.compact-menu-presented): Rectangle { layout-order: Locale.rtl ? -1 : 1; horizontal-stretch: 1; background: transparent; }
-                    sidebar-toggle := Action { layout-order: Locale.rtl ? -2 : 2; text: ""; accessible-label: "Toggle sidebar"; width: 36px; corner-radius: root.compact-menu-presented ? 18px : 14px; icon-only: root.compact-menu-presented; clicked => { root.toggle-sidebar(); }
+                    sidebar-toggle := Action { layout-order: Locale.rtl ? -2 : 2; text: ""; accessible-label: root.english
+                        ? ((root.compact-menu-open || root.sidebar-open) ? "Collapse navigation" : "Expand navigation")
+                        : ((root.compact-menu-open || root.sidebar-open) ? "جمع کردن پیمایش" : "باز کردن پیمایش"); width: 36px; corner-radius: root.compact-menu-presented ? 18px : 14px; icon-only: root.compact-menu-presented; clicked => { root.toggle-sidebar(); }
                         Image { source: ((root.sidebar-open || root.compact-menu-presented) == Locale.rtl) ? @image-url("../assets/chevron-right.svg") : @image-url("../assets/chevron-left.svg"); width: 20px; height: 20px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2; }
                     }
                 }
@@ -1421,7 +1827,13 @@ export component AppWindow inherits Window {
                 log-nav := NavAction { order: 3; text: root.log-label; icon: @image-url("../assets/nav-log.svg"); expanded: (root.sidebar-open || root.compact-menu-presented); overlay: root.compact-menu-presented; selected: root.page == 2; clicked => { root.select-page(2); } }
                 settings-nav := NavAction { order: 4; text: root.english ? "Settings" : "تنظیمات"; icon: @image-url("../assets/nav-settings.svg"); expanded: (root.sidebar-open || root.compact-menu-presented); overlay: root.compact-menu-presented; selected: root.page == 4; clicked => { root.select-page(4); } }
                 conflicts-nav := NavAction { order: 5; text: (root.english ? "Audio conflicts" : "تداخل صوتی") + (root.conflicts.length > 0 ? " (" + root.conflicts.length + ")" : ""); icon: @image-url("../assets/nav-conflicts.svg"); expanded: (root.sidebar-open || root.compact-menu-presented); overlay: root.compact-menu-presented; selected: root.page == 5; clicked => { root.select-page(5); root.refresh-conflicts(); } }
-                about-nav := NavAction { order: 6; text: root.english ? "About" : "درباره برنامه"; icon: @image-url("../assets/nav-about.svg"); expanded: (root.sidebar-open || root.compact-menu-presented); overlay: root.compact-menu-presented; selected: root.page == 6; clicked => { root.select-page(6); } }
+                about-nav := NavAction {
+                    order: 6; text: root.english ? "About" : "درباره برنامه"; icon: @image-url("../assets/nav-about.svg");
+                    expanded: (root.sidebar-open || root.compact-menu-presented); overlay: root.compact-menu-presented; selected: root.page == 6;
+                    notice-text: root.english ? "New version available" : "نسخه جدید موجود است";
+                    notice-version: root.app-update-notice-version;
+                    clicked => { root.select-about(); }
+                }
                 if root.cable-warning-visible: Rectangle {
                     height: (root.sidebar-open || root.compact-menu-presented) ? 105px : 38px;
                     background: #503a2233; border-radius: 12px; border-width: 1px; border-color: #d5a16670;
@@ -1447,6 +1859,36 @@ export component AppWindow inherits Window {
                 FlexboxLayout { flex-direction: FlexboxLayoutDirection.row; flex-wrap: no-wrap; alignment: stretch; spacing: 14px;
                     confirmation-cancel := Action { layout-order: Locale.rtl ? 0 : 0; text: root.english ? "Cancel" : "انصراف"; clicked => { root.pending-conflict = -1; } }
                     confirmation-end := Action { layout-order: Locale.rtl ? -1 : 1; text: root.english ? "End app" : "بستن کامل برنامه"; selected: true; clicked => { root.end-conflict(root.pending-conflict); root.pending-conflict = -1; } }
+                }
+            }
+        }
+    }
+    Rectangle { visible: root.confirm-recovery-exit; background: #020716b0;
+        TouchArea { }
+        Rectangle { width: min(480px, parent.width - 24px); height: min(230px, parent.height - 24px); x: (parent.width - self.width)/2; y: (parent.height - self.height)/2; border-radius: 26px;
+            Image { width: parent.width; height: parent.height; source: @image-url("../assets/surface-modal.png", nine-slice(26)); }
+            VerticalLayout { padding: 24px; spacing: 14px;
+                Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "Exit and keep audio recovery?" : "خروج با حفظ بازیابی صدا؟"; color: Colors.text; font-size: 20px; font-weight: 700; wrap: word-wrap; }
+                if root.recovery-detail != "": Text { horizontal-alignment: Locale.rtl ? right : left; text: root.recovery-detail; color: Colors.text; wrap: word-wrap; font-size: 12px; }
+                Text { horizontal-alignment: Locale.rtl ? right : left; text: root.english ? "The app will retry recovery on the next launch. If Windows still plays to the cable, select speakers or headphones in Windows Sound settings." : "برنامه در اجرای بعدی بازیابی را دوباره امتحان می‌کند. اگر صدای ویندوز هنوز روی کابل است، در تنظیمات صدا بلندگو یا هدفون را انتخاب کنید."; color: Colors.muted; wrap: word-wrap; font-size: 12px; }
+                Rectangle {
+                    height: 36px;
+                    recovery-exit-cancel := Action {
+                        width: (parent.width - 12px) / 2;
+                        x: Locale.rtl ? parent.width - self.width : 0px;
+                        reveal-on-focus: false;
+                        text: root.english ? "Stay open" : "باز بماند";
+                        clicked => { root.confirm-recovery-exit = false; }
+                    }
+                    recovery-exit-confirm := Action {
+                        width: recovery-exit-cancel.width;
+                        x: Locale.rtl ? 0px : parent.width - self.width;
+                        reveal-on-focus: false;
+                        text: root.english ? "Exit and keep recovery" : "خروج و حفظ بازیابی";
+                        primary: true;
+                        selected: true;
+                        clicked => { root.preserve-recovery-exit(); }
+                    }
                 }
             }
         }

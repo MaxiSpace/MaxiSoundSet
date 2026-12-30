@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app_log;
+#[cfg(feature = "activation-probe")]
+mod activation_probe;
 mod app_update;
 mod update_handoff;
 mod audio_engine;
 mod audio_routing;
 mod background;
+mod device_scans;
+use device_scans::*;
 mod components;
 mod cable_evidence;
 mod official_cable;
@@ -15,6 +19,7 @@ mod enhancer;
 mod loudness;
 mod native_tray;
 mod osd;
+mod run_validation;
 mod settings;
 mod startup;
 mod window_repaint;
@@ -24,7 +29,7 @@ use settings::Settings;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -36,6 +41,22 @@ struct DeviceChoice {
     id: String,
     name: String,
     available: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunOrigin { Foreground, Tray, Hotkey, Startup }
+
+#[derive(Clone)]
+struct RunRequest {
+    origin: RunOrigin,
+    config: Settings,
+}
+
+impl RunRequest {
+    fn matches_route(&self, current: &Settings) -> bool {
+        self.config.mode == current.mode && self.config.auto_route == current.auto_route
+            && self.config.output_id == current.output_id && self.config.source_id == current.source_id
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -50,13 +71,14 @@ impl AudioErrorPresentation {
     }
 }
 fn device_invalidated_notice(english: bool) -> &'static str {
-    if english { "Audio device disconnected or changed. Connect or select a device, refresh devices, then Run." }
-    else { "دستگاه صوتی قطع شد یا تغییر کرد. دستگاه را وصل یا انتخاب کن؛ سپس «به‌روزرسانی» و «اجرا» را بزن." }
+    if english { "Audio device disconnected or changed.\nReconnect it or choose another device, then select Run." }
+    else { "دستگاه صوتی قطع شد یا تغییر کرد.\nدستگاه را وصل یا عوض کن و «اجرا» را بزن." }
 }
 
 struct State {
     background: background::Background,
-    devices_pending: bool,
+    scans: ScanCycle,
+    recovery_routes: Vec<core_audio::RouteRestore>,
     conflicts_pending: bool,
     exiting: bool,
     settings: Settings,
@@ -64,16 +86,24 @@ struct State {
     engine: AudioEngine,
     components: components::Manager,
     app_updates: app_update::Manager,
+    app_update_notice: app_update::Notice,
+    pending_app_update: Option<AppUpdateAction>,
     update_handoff_result: Option<std::sync::mpsc::Receiver<Result<update_handoff::HealthProbe>>>,
     update_health: Option<update_handoff::HealthProbe>,
     outputs: Vec<DeviceChoice>,
     sources: Vec<DeviceChoice>,
     device_inventory: Vec<core_audio::DeviceInfo>,
+    stable_ids: HashMap<String, String>,
+    complete_cable_scan: Option<background::CablePresence>,
+    run_errors: run_validation::Issues,
+    pending_run: Option<RunRequest>,
+    starting_run: Option<RunRequest>,
+    failed_run_for_refresh: Option<RunRequest>,
     history: VecDeque<LevelPoint>,
     save_at: Option<Instant>,
     error: Option<String>,
     audio_error_presentation: Option<AudioErrorPresentation>,
-    initialization_error: Option<String>,
+    recovery_error: Option<String>,
     audio_apps: Vec<conflicts::AudioApp>,
     conflict_scan_at: Instant,
     unmute_target: Option<i32>,
@@ -84,14 +114,13 @@ fn begin_component_check(ui: &AppWindow) {
     ui.set_components_busy(true);
     ui.set_components_installing(false);
     ui.set_component_check_state(1);
-    ui.set_component_message("".into());
+    ui.set_component_install_status(CableInstallStatus::Idle);
     ui.set_download_progress(0.0);
     ui.set_latest_version("".into());
     ui.set_update_available(false);
 }
-fn finish_component_check(ui: &AppWindow, installed: bool, outcome: components::CheckOutcome) {
+fn finish_component_check(ui: &AppWindow, outcome: components::CheckOutcome) {
     ui.set_components_busy(false);
-    ui.set_cable_installed(installed);
     ui.set_component_check_state(match outcome {
         components::CheckOutcome::NotInstalled => 6,
         components::CheckOutcome::NewerAvailable => 2,
@@ -107,7 +136,8 @@ fn component_error(ui: &AppWindow, error: String) {
         log::error!("VB-CABLE update check: {error}");
     } else {
         ui.set_components_installing(false);
-        ui.set_component_message(error.into());
+        log::error!("VB-CABLE operation: {error}");
+        ui.set_component_install_status(CableInstallStatus::Failed);
     }
 }
 fn app_update_error(ui: &AppWindow, error: &str) {
@@ -123,6 +153,87 @@ fn app_update_error(ui: &AppWindow, error: &str) {
     ui.set_app_update_cancelling(false);
     ui.set_app_update_state(4);
 }
+
+#[derive(Clone, Copy)]
+enum AppUpdateAction { Check, Install }
+
+fn show_app_update_release(ui: &AppWindow, version: &str, available: bool) {
+    ui.set_app_release_notes_ready(true);
+    ui.set_app_latest_version(format!("v{version}").into());
+    ui.set_app_update_installable(available);
+    ui.set_app_update_cancelling(false);
+    ui.set_app_update_state(if available { 3 } else { 2 });
+}
+
+fn app_update_cancelled(ui: &AppWindow) {
+    ui.set_app_update_cancelling(false);
+    ui.set_app_update_progress(0.0);
+    ui.set_app_update_state(8);
+}
+
+fn sync_app_update_notice(ui: &AppWindow, state: &State) {
+    let shown = ui.get_app_update_notice_version();
+    match state.app_update_notice.visible_version(&state.settings, app_update::unix_seconds()) {
+        Some(version) if shown.strip_prefix('v') != Some(version) =>
+            ui.set_app_update_notice_version(format!("v{version}").into()),
+        None if !shown.is_empty() => ui.set_app_update_notice_version("".into()),
+        _ => (),
+    }
+}
+
+fn app_update_allowed(ui: &AppWindow, state: &State) -> bool {
+    !state.exiting && state.update_handoff_result.is_none() && state.update_health.is_none()
+        && ui.get_app_update_state() != 7
+}
+
+fn start_app_update_action(ui: &AppWindow, state: &mut State, action: AppUpdateAction) {
+    if !app_update_allowed(ui, state) || state.pending_app_update.is_some() {
+        return;
+    }
+    let automatic = state.app_updates.checking_automatically();
+    if state.app_updates.busy && !automatic {
+        return;
+    }
+    if matches!(action, AppUpdateAction::Install) {
+        if !ui.get_app_update_installable() {
+            return;
+        }
+        if !ui.get_recovery_ready() || !ui.get_devices_ready() || state.scans.pending() || state.components.busy {
+            app_update_error(ui, "UPD_RECOVERY: audio initialization or recovery is not ready");
+            return;
+        }
+    }
+    if automatic {
+        state.app_updates.cancel();
+        state.pending_app_update = Some(action);
+    } else {
+        match action {
+            AppUpdateAction::Check => state.app_updates.start(env!("CARGO_PKG_VERSION"), false),
+            AppUpdateAction::Install => {
+                if let Err(error) = state.app_updates.download() {
+                    app_update_error(ui, &format!("{error:#}"));
+                    return;
+                }
+            }
+        }
+    }
+    ui.set_app_update_progress(0.0);
+    ui.set_app_update_cancelling(false);
+    match action {
+        AppUpdateAction::Check => {
+            ui.set_app_latest_version("".into());
+            ui.set_app_update_installable(false);
+            ui.set_app_release_notes_ready(false);
+            ui.set_app_update_state(1);
+        }
+        AppUpdateAction::Install => ui.set_app_update_state(5),
+    }
+}
+
+fn save_app_update_notice(state: &State, cache: app_update::NoticeCache) {
+    let _ = state.background.submit(background::Job::SaveAppUpdateNotice(cache, state.data.clone()));
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HotkeyPendingAudio { Start, Stop }
 fn strings(values: Vec<String>) -> ModelRc<slint::SharedString> {
@@ -244,7 +355,9 @@ fn present_audio_failure(ui: &AppWindow, state: &mut State, osd: &Rc<RefCell<Opt
         if presentation.is_none() || !dashboard_accepts_notice(ui) {
             notify_audio_failure(ui, osd, "عملیات صدا ناموفق بود", "Audio action failed", &display);
         }
-    } else { show(ui); }
+    } else if state.starting_run.is_none() {
+        show(ui);
+    }
 }
 fn notify_target(ui: &AppWindow, osd: &Rc<RefCell<Option<osd::Osd>>>, anchor: Option<(i32, i32)>) {
     let english = ui.get_english();
@@ -282,17 +395,15 @@ fn target_after_wheel(current: i32, steps: i32, mode: i32) -> i32 {
 fn tray_scroll_allowed(ui: &AppWindow, state: &State) -> bool {
     !state.exiting && !ui.get_busy() && !state.components.busy && ui.get_hotkey_capture_index() < 0
 }
-fn audio_toggle_allowed(ui: &AppWindow, state: &State) -> bool {
-    !ui.get_busy() && !state.exiting && (ui.get_running()
-        || (!state.components.busy && !state.devices_pending && ui.get_devices_ready() && ui.get_recovery_ready()
-            && selected_devices_available(ui, state)))
-}
-fn handle_tray_start(ui: &AppWindow, state: &Rc<RefCell<State>>) {
-    // A queued Run is an explicit start request, never a toggle into Stop.
-    // Release the State borrow before invoking the callback, which rechecks
-    // the same readiness gate and marks an accepted start busy synchronously.
-    let allowed = !ui.get_running() && audio_toggle_allowed(ui, &state.borrow());
-    if allowed { ui.invoke_toggle_audio(); }
+fn stop_audio(ui: &AppWindow, state: &mut State) -> bool {
+    if !ui.get_running() || ui.get_busy() || state.exiting || state.update_health.is_some() {
+        return false;
+    }
+    clear_audio_error(ui, state);
+    state.engine.stop();
+    ui.set_busy(true);
+    ui.set_status("Stopping and restoring audio…".into());
+    true
 }
 fn profile_label(profile: i32, english: bool) -> &'static str {
     const EN: [&str; 8] = ["System default", "Gentle", "Voice / dialogue", "Music", "Cinema", "Warm & relaxed", "Gaming focus", "Custom equalizer"];
@@ -350,18 +461,9 @@ fn handle_hotkey(ui: &AppWindow, state: &Rc<RefCell<State>>, osd: &Rc<RefCell<Op
         }
         3 => {
             if ui.get_running() { notify_action(ui, osd, osd::NoticeIcon::Play, "صدا در حال اجراست", "Audio already running", "", ""); }
-            else if !ui.get_devices_ready() || !ui.get_recovery_ready() {
-                notify_action(ui, osd, osd::NoticeIcon::Warning, "صدا هنوز آماده نیست", "Audio is not ready", "منتظر آماده‌شدن دستگاه‌ها و بازیابی صدا بمان.", "Wait for audio-device initialization and recovery.");
-            }
-            else {
-                ui.invoke_toggle_audio();
-                if ui.get_busy() {
-                    state.borrow_mut().hotkey_pending_audio = Some(HotkeyPendingAudio::Start);
-                    notify_action(ui, osd, osd::NoticeIcon::Play, "در حال شروع صدا", "Starting audio", "در انتظار آماده‌شدن موتور صدا", "Waiting for the audio engine");
-                } else {
-                    let detail = state.borrow().error.clone().unwrap_or_else(|| "موتور صدا شروع نشد".into());
-                    notify_audio_failure(ui, osd, "شروع صدا ناموفق بود", "Could not start audio", &detail);
-                }
+            else if !request_audio_run(ui, &mut state.borrow_mut(), RunOrigin::Hotkey) {
+                let detail = ui.get_status();
+                notify_audio_failure(ui, osd, "شروع صدا ناموفق بود", "Could not start audio", detail.as_str());
             }
         }
         4 => {
@@ -372,8 +474,7 @@ fn handle_hotkey(ui: &AppWindow, state: &Rc<RefCell<State>>, osd: &Rc<RefCell<Op
             } else { notify_action(ui, osd, osd::NoticeIcon::Warning, "صدا اجرا نیست", "Audio is not running", "برای مکث، ابتدا صدا را اجرا کن.", "Start audio before using pause."); }
         }
         5 => {
-            if ui.get_running() {
-                state.borrow().engine.stop(); ui.set_busy(true); ui.set_status("Stopping and restoring audio…".into());
+            if stop_audio(ui, &mut state.borrow_mut()) {
                 state.borrow_mut().hotkey_pending_audio = Some(HotkeyPendingAudio::Stop);
                 notify_action(ui, osd, osd::NoticeIcon::Stop, "در حال توقف صدا", "Stopping audio", "در حال بازگردانی دستگاه صدا", "Restoring the audio device");
             } else { notify_action(ui, osd, osd::NoticeIcon::Stop, "صدا متوقف است", "Audio is already stopped", "", ""); }
@@ -575,26 +676,32 @@ fn open(target: &str) {
     }
 }
 fn refresh(ui: &AppWindow, state: &mut State) -> Result<bool> {
-    // Internal component callbacks share this boundary with the manual button.
-    // Pause retains live streams, so it must not permit inventory replacement.
-    if state.devices_pending || state.exiting || ui.get_running()
-        || ui.get_busy() || state.components.busy {
+    if state.scans.active.is_some() || state.scans.recovery.is_some() || state.exiting
+        || ui.get_confirm_recovery_exit() || ui.get_running() || ui.get_busy() || state.components.busy {
         return Ok(false);
     }
-    let submitted = state.background.submit(if ui.get_recovery_ready() {
-        background::Job::Devices
+    if ui.get_recovery_ready() {
+        submit_scan(ui, state, background::Scan::Inventory)?;
     } else {
-        background::Job::Initialize(state.data.clone())
-    });
-    if let Err(error) = submitted {
-        ui.set_devices_ready(false);
-        ui.set_device_refresh_state(3);
-        return Err(error);
+        initialize_devices(ui, state, None)?;
     }
-    state.devices_pending = true;
-    ui.set_devices_ready(false);
-    ui.set_device_refresh_state(0);
     Ok(true)
+}
+fn request_replacement(ui: &AppWindow, state: &mut State) {
+    if state.recovery_routes.is_empty() || state.scans.pending() || state.scans.recovery.is_some()
+        || state.exiting || state.components.busy || ui.get_running() || ui.get_busy()
+        || ui.get_recovery_ready() || !ui.get_devices_ready() || ui.get_confirm_recovery_exit()
+        || ui.get_recovery_index() <= 0 { return; }
+    let Some(row) = state.outputs.iter().filter(|row| row.available).nth(ui.get_recovery_index() as usize)
+        .filter(|row| row.available && !row.id.is_empty()) else { return };
+    let choice = core_audio::RecoveryChoice {
+        routes: state.recovery_routes.clone(),
+        id: row.id.clone(),
+        stable: state.stable_ids.get(&row.id).cloned(),
+    };
+    if let Err(error) = initialize_devices(ui, state, Some(choice)) {
+        log::error!("Recovery selection: {error:#}");
+    }
 }
 fn request_device_refresh(ui: &AppWindow, state: &mut State) {
     match refresh(ui, state) {
@@ -619,12 +726,19 @@ fn log_device_selection(context: &str, state: &State) {
         state.settings.output_id, available(&state.outputs, &state.settings.output_id),
         state.settings.auto_route);
 }
-fn selected_devices_available(ui: &AppWindow, state: &State) -> bool {
-    let available = |rows: &[DeviceChoice], index: i32| {
-        usize::try_from(index).ok().and_then(|i| rows.get(i)).is_some_and(|row| row.available)
-    };
-    available(&state.outputs, ui.get_output_index())
-        && (ui.get_mode() != 1 || available(&state.sources, ui.get_source_index()))
+fn sync_run_issues(ui: &AppWindow, state: &mut State) {
+    let issues = state.complete_cable_scan.map_or_else(run_validation::Issues::default, |cable| {
+        let config = prospective_run_config(ui, state, RunOrigin::Foreground);
+        run_validation::evaluate(&config, &state.device_inventory, cable)
+    });
+    if state.run_errors.output != issues.output { state.run_errors.output = None; }
+    if state.run_errors.input != issues.input { state.run_errors.input = None; }
+    let [output, input] = issues.messages(ui.get_english());
+    ui.set_run_output_issue(output.into());
+    ui.set_run_input_issue(input.into());
+    ui.set_run_output_error(state.run_errors.output.is_some());
+    ui.set_run_input_error(state.run_errors.input.is_some());
+    ui.set_run_components_link(issues.input == Some(run_validation::InputIssue::CableAbsent));
 }
 fn sync_device_labels(ui: &AppWindow, state: &State) {
     let english = ui.get_english();
@@ -633,7 +747,7 @@ fn sync_device_labels(ui: &AppWindow, state: &State) {
             if source {
                 if state.device_inventory.iter().any(|d| d.virtual_input) {
                     if english { "Select a virtual input" } else { "ورودی مجازی را انتخاب کن" }
-                } else if english { "Install VB-CABLE first" } else { "ابتدا VB-CABLE را نصب کنید" }
+                } else if english { "No active virtual input" } else { "ورودی مجازی فعال نیست" }
             } else if english { "System default" } else { "خروجی پیش‌فرض ویندوز" }.to_string()
         } else if row.available {
             row.name.clone()
@@ -648,6 +762,17 @@ fn sync_device_labels(ui: &AppWindow, state: &State) {
     let output_index = ui.get_output_index();
     let source_index = ui.get_source_index();
     ui.set_outputs(strings(state.outputs.iter().map(|row| label(row, false)).collect()));
+    ui.set_recovery_targets(strings(state.outputs.iter().filter(|row| row.available).map(|row| {
+        if row.id.is_empty() {
+            if ui.get_english() { "Choose recovery output".into() } else { "انتخاب مقصد بازیابی".into() }
+        } else if state.outputs.iter().any(|other| other.available && other.id != row.id && other.name == row.name) {
+            let suffix = |id: &str| id.trim_end_matches('}').chars().rev().take(8).collect::<String>().chars().rev().collect::<String>();
+            let short = suffix(&row.id);
+            let duplicate = state.outputs.iter().any(|other| other.available && other.id != row.id
+                && other.name == row.name && suffix(&other.id) == short);
+            format!("{} · {}",row.name,if duplicate { &row.id } else { &short })
+        } else { label(row, false) }
+    }).collect()));
     ui.set_sources(strings(state.sources.iter().map(|row| label(row, true)).collect()));
     ui.set_output_index(output_index);
     ui.set_source_index(source_index);
@@ -661,9 +786,28 @@ fn sync_device_availability(ui: &AppWindow, state: &State) {
     ui.set_source_unavailable(unavailable(&state.sources, ui.get_source_index()));
 }
 fn apply_devices(ui: &AppWindow, state: &mut State, all: Vec<core_audio::DeviceInfo>) {
-    let cable = all
-        .iter()
-        .any(|d| d.vb_cable);
+    let output_changed = refresh_endpoint_preference(
+        &mut state.settings.output_id, &mut state.settings.output_stable_id,
+        &state.stable_ids, all.iter().filter(|device| !device.virtual_input),
+    );
+    let source_changed = refresh_endpoint_preference(
+        &mut state.settings.source_id, &mut state.settings.source_stable_id,
+        &state.stable_ids, all.iter().filter(|device| device.virtual_input),
+    );
+    if output_changed || source_changed {
+        state.save_at = Some(Instant::now());
+    }
+    let output_id = state.settings.output_id.clone();
+    let source_id = if state.settings.source_id.is_empty() {
+        audio_routing::initial_source(&all).unwrap_or_default()
+    } else {
+        state.settings.source_id.clone()
+    };
+    update_device_rows(ui, state, all, &output_id, &source_id);
+    log_device_selection("Scan completed", state);
+}
+
+fn update_device_rows(ui: &AppWindow, state: &mut State, all: Vec<core_audio::DeviceInfo>, output_id: &str, source_id: &str) {
     let mut outputs = vec![DeviceChoice { id: String::new(), name: String::new(), available: true }];
     let mut sources = Vec::new();
     for d in &all {
@@ -674,90 +818,172 @@ fn apply_devices(ui: &AppWindow, state: &mut State, all: Vec<core_audio::DeviceI
             outputs.push(row);
         }
     }
-    // Only an empty source preference opts into choosing the initial cable.
-    if state.settings.source_id.is_empty() {
-        if let Some(id) = audio_routing::initial_source(&all) { state.settings.source_id = id; }
-    }
     for (rows, previous, selected) in [
-        (&mut outputs, &state.outputs, &state.settings.output_id),
-        (&mut sources, &state.sources, &state.settings.source_id),
+        (&mut outputs, &state.outputs, output_id),
+        (&mut sources, &state.sources, source_id),
     ] {
-        if !selected.is_empty() && !rows.iter().any(|row| &row.id == selected) {
-            let name = previous.iter().find(|row| &row.id == selected).map(|row| row.name.clone()).unwrap_or_default();
-            rows.push(DeviceChoice { id: selected.clone(), name, available: false });
+        if !selected.is_empty() && !rows.iter().any(|row| row.id == selected) {
+            let name = previous.iter().find(|row| row.id == selected).map(|row| row.name.clone()).unwrap_or_default();
+            rows.push(DeviceChoice { id: selected.into(), name, available: false });
         }
     }
     if sources.is_empty() || state.settings.source_id.is_empty() {
         sources.insert(0, DeviceChoice { id: String::new(), name: String::new(), available: false });
     }
-    state.device_inventory = all.clone();
+    state.device_inventory = all;
     state.outputs = outputs;
     state.sources = sources;
     ui.set_output_index(
         state
             .outputs
             .iter()
-            .position(|row| row.id == state.settings.output_id)
+            .position(|row| row.id == output_id)
             .unwrap_or(0) as i32,
     );
     ui.set_source_index(
         state
             .sources
             .iter()
-            .position(|row| row.id == state.settings.source_id)
+            .position(|row| row.id == source_id)
             .unwrap_or(0) as i32,
     );
     sync_device_labels(ui, state);
-    ui.set_cable_installed(cable);
-    ui.set_component_status(
-        if cable {
-            "VB-CABLE detected"
-        } else {
-            "VB-CABLE is required for Full boost"
-        }
-        .into(),
-    );
-    let pack = state.components.state.confirmed_pack;
-    ui.set_installed_version(
-        if pack > 0 && cable {
-            format!("Pack{pack} (last confirmed installation)")
-        } else if cable {
-            "Installed · package version unknown".into()
-        } else {
-            "Not installed".into()
-        }
-        .into(),
-    );
-    log::info!("Refreshed {} audio outputs; VB-CABLE={cable}", all.len());
-    log_device_selection("Scan completed", state);
     ui.set_devices_ready(true);
 }
-fn apply_device_result(ui: &AppWindow, state: &mut State, result: Result<Vec<core_audio::DeviceInfo>>) {
-    let manual = ui.get_device_refresh_state() == 1;
-    state.devices_pending = false;
+
+fn refresh_endpoint_preference<'a>(
+    id: &mut String,
+    stable_id: &mut Option<String>,
+    stable_ids: &HashMap<String, String>,
+    devices: impl Iterator<Item = &'a core_audio::DeviceInfo> + Clone,
+) -> bool {
+    if id.is_empty() {
+        return stable_id.take().is_some();
+    }
+    if devices.clone().any(|device| device.id == *id) {
+        if let Some(known) = stable_ids.get(id) {
+            if stable_id.as_ref() != Some(known) {
+                *stable_id = Some(known.clone());
+                return true;
+            }
+        }
+        return false;
+    }
+    let Some(saved) = stable_id.as_ref() else { return false; };
+    let matches = devices.filter(|device| stable_ids.get(&device.id) == Some(saved));
+    if let Some(current) = core_audio::unique_id(matches.map(|device|device.id.as_str())) {
+        log::info!("Reidentified saved audio endpoint: {:?} -> {:?}", id, current);
+        *id = current.into();
+        return true;
+    }
+    false
+}
+
+fn apply_cable_presence(ui: &AppWindow, state: &State, presence: background::CablePresence) {
+    use background::CablePresence::*;
+    ui.set_cable_presence(match presence { Active => 1, Inactive => 2, Absent => 3, Unknown => 4 });
+    let pack = state.components.state.confirmed_pack;
+    ui.set_confirmed_cable_pack(if pack > 0 { format!("Pack{pack}").into() } else { "".into() });
+}
+
+fn apply_device_result(ui: &AppWindow, state: &mut State, result: Result<background::DeviceScan>) {
+    let notice = ui.get_device_refresh_state();
+    let manual = notice == 1 || (state.scans.recovery.is_some() && notice == 2);
+    let failed_run = state.failed_run_for_refresh.take();
+    state.scans.active = None;
+    ui.set_scanning(false);
+    ui.set_recovery_index(0);
+    ui.set_inventory_status(result.as_ref().map(inventory_status).unwrap_or(0));
     match result {
-        Ok(devices) => {
-            apply_devices(ui, state, devices);
-            ui.set_device_refresh_state(if manual { 2 } else { 0 });
+        Ok(scan) => {
+            log::info!("Refreshed {} active audio outputs; VB-CABLE={:?}; incomplete={}",
+                scan.devices.len(), scan.cable, scan.incomplete);
+            apply_cable_presence(ui, state, scan.cable);
+            state.complete_cable_scan = (!scan.incomplete).then_some(scan.cable);
+            state.stable_ids = scan.stable_ids;
+            if ui.get_running() {
+                let config = state.settings.clone();
+                update_device_rows(ui, state, scan.devices, &config.output_id, &config.source_id);
+            } else {
+                apply_devices(ui, state, scan.devices);
+            }
+            ui.set_device_refresh_state(if scan.incomplete { 4 } else if manual { 2 } else { 0 });
         }
         Err(error) => {
             // Keep the last inventory and audio/recovery error. A scan failure
             // cannot establish that remembered endpoints have disappeared.
             log::error!("Audio devices: {error:#}");
             log_device_selection("Scan failed; prior inventory/preferences retained", state);
+            apply_cable_presence(ui, state, background::CablePresence::Unknown);
+            state.complete_cable_scan = None;
             ui.set_devices_ready(false);
             ui.set_device_refresh_state(3);
         }
     }
+    if let (Some(run), Some(cable)) = (failed_run, state.complete_cable_scan) {
+        let config = prospective_run_config(ui, state, run.origin);
+        if run.matches_route(&config) {
+            let issues = run_validation::evaluate(&config, &state.device_inventory, cable);
+            state.run_errors = issues;
+            sync_run_issues(ui, state);
+            if issues != run_validation::Issues::default() && dashboard_accepts_notice(ui) {
+                ui.invoke_focus_run_issue();
+            }
+            return;
+        }
+    }
+    sync_run_issues(ui, state);
+}
+fn recovery_notice(english: bool, exiting: bool) -> &'static str {
+    match (english, exiting) {
+        (true, false) => "Audio recovery is pending. Reconnect the previous output or choose speakers or headphones as the Windows default. Then select Refresh devices.",
+        (true, true) => "Audio recovery blocked exit. Reconnect the previous output or choose speakers or headphones as the Windows default. Then select Exit app again.",
+        (false, false) => "بازیابی صدا کامل نشده. دستگاه قبلی را وصل کن یا بلندگو یا هدفون را خروجی پیش‌فرض ویندوز کن. سپس «به‌روزرسانی دستگاه‌ها» را بزن.",
+        (false, true) => "بازیابی صدا مانع خروج شد. دستگاه قبلی را وصل کن یا بلندگو یا هدفون را خروجی پیش‌فرض ویندوز کن. سپس دوباره «خروج از برنامه» را بزن.",
+    }
+}
+fn present_recovery_failure(ui: &AppWindow, state: &mut State, message: &str) {
+    state.recovery_error = Some(message.into());
+    state.error = Some(message.into());
+    state.audio_error_presentation = None;
+    ui.set_recovery_ready(false);
+    ui.set_status(message.into());
+    ui.set_audio_error(message.into());
+}
+fn mark_stop_recovery_pending(ui: &AppWindow, state: &mut State) {
+    if !ui.get_recovery_ready() { return; }
+    // Keep the worker's diagnostic visible until the retry has a result.
+    // A successful retry owns only the recovery notice, not the stop cause.
+    if state.error.is_some() {
+        ui.set_recovery_ready(false);
+    } else {
+        present_recovery_failure(ui, state, recovery_notice(ui.get_english(), false));
+    }
+}
+
+fn recovery_detail(english: bool, recovery: &background::PendingRecovery) -> String {
+    let roles = if english { ["Console", "Multimedia", "Communications"] }
+        else { ["صدای عمومی", "چندرسانه‌ای", "تماس‌ها"] };
+    let mut pending = Vec::new();
+    if recovery.volume { pending.push(if english { "previous output volume" } else { "ولوم خروجی قبلی" }); }
+    pending.extend(recovery.roles.iter().filter_map(|&role| roles.get(role as usize).copied()));
+    if pending.is_empty() { return String::new(); }
+    if english { format!("Pending audio settings · {}", pending.join(", ")) }
+    else { format!("تنظیمات معوق صدا · {}", pending.join("، ")) }
 }
 fn apply_initialization_result(ui: &AppWindow, state: &mut State, result: Result<()>) {
+    state.recovery_routes.clear();
+    ui.set_can_replace_route(false);
+    state.scans.recovery = None;
+    ui.set_recovering_audio(false);
     match result {
         Ok(()) => {
             ui.set_recovery_ready(true);
-            if let Some(owned) = state.initialization_error.take() {
-                // Clear only this operation's previous failure. A newer audio
-                // or safe-exit error can replace either channel independently.
+            ui.set_recovery_detail("".into());
+            if let Some(owned) = state.recovery_error.take() {
+                // A newer unrelated failure can replace either channel.
                 if state.error.as_deref() == Some(owned.as_str()) { state.error = None; }
+                if ui.get_status().as_str() == owned { ui.set_status("".into()); }
                 if ui.get_audio_error().as_str() == owned {
                     state.audio_error_presentation = None;
                     ui.set_audio_error("".into());
@@ -765,18 +991,21 @@ fn apply_initialization_result(ui: &AppWindow, state: &mut State, result: Result
             }
         }
         Err(error) => {
-            // Initialize emits no Devices event on failure, so finish the scan here.
-            state.devices_pending = false;
-            ui.set_devices_ready(false);
-            ui.set_recovery_ready(false);
-            ui.set_device_refresh_state(3);
-            let message = format!("{error:#}");
-            log::error!("Startup recovery: {message}");
-            state.initialization_error = Some(message.clone());
-            state.error = Some(message.clone());
-            state.audio_error_presentation = None;
-            ui.set_status(message.clone().into());
-            ui.set_audio_error(message.into());
+            log::error!("Startup recovery: {error:#}");
+            if let Some(pending) = error.downcast_ref::<background::PendingRecovery>() {
+                state.recovery_routes.clone_from(&pending.routes);
+                ui.set_can_replace_route(!state.recovery_routes.is_empty());
+                present_recovery_failure(ui, state, recovery_notice(ui.get_english(), false));
+                ui.set_recovery_detail(recovery_detail(ui.get_english(), pending).into());
+            } else {
+                let message = if ui.get_english() {
+                    "Audio recovery could not be verified. Check Log, then select Refresh devices."
+                } else {
+                    "بازیابی صدا تایید نشد. «گزارش فعالیت» را ببین و بعد «به‌روزرسانی دستگاه‌ها» را بزن."
+                };
+                present_recovery_failure(ui, state, message);
+                ui.set_recovery_detail("".into());
+            }
         }
     }
 }
@@ -858,7 +1087,7 @@ fn set_eq_model(ui: &AppWindow, gains: [f32; 10]) {
     );
 }
 fn read_config(ui: &AppWindow, s: &mut State) {
-    if s.exiting {
+    if s.exiting || s.update_health.is_some() {
         return;
     }
     let max_target = if ui.get_mode() == 0 { 100 } else { 200 };
@@ -876,6 +1105,7 @@ fn read_config(ui: &AppWindow, s: &mut State) {
     ui.set_target(s.settings.target);
     s.settings.default_volume = ui.get_default_volume().clamp(0, 100);
     let language_changed = s.settings.english != ui.get_english();
+
     s.settings.boost_db = ui.get_boost().clamp(0, 36);
     s.settings.speed = ui.get_reaction().clamp(0, 2);
     s.settings.intensity = ui.get_intensity().clamp(0, 2);
@@ -888,77 +1118,200 @@ fn read_config(ui: &AppWindow, s: &mut State) {
     s.settings.auto_route = ui.get_auto_route();
     s.settings.debug_log = ui.get_debug_log();
     s.settings.english = ui.get_english();
+
     if language_changed {
         sync_hotkey_rows(ui, s);
         refresh_audio_error_presentation(ui, s);
     }
     if let Some(row) = usize::try_from(ui.get_output_index()).ok().and_then(|i| s.outputs.get(i)) {
-        s.settings.output_id = row.id.clone();
-    }
-    if let Some(row) = usize::try_from(ui.get_source_index()).ok().and_then(|i| s.sources.get(i)) {
-        s.settings.source_id = row.id.clone();
+        if row.id != s.settings.output_id {
+            s.settings.output_id = row.id.clone();
+            s.settings.output_stable_id = s.stable_ids.get(&row.id).cloned();
+            s.run_errors.output = None;
+        }
     }
     if language_changed { sync_device_labels(ui, s); }
     else { sync_device_availability(ui, s); }
+    sync_run_issues(ui, s);
     s.engine.update(&s.settings);
     app_log::AppLogger::set_debug(s.settings.debug_log);
     s.save_at = Some(Instant::now());
 }
-fn prepare_audio_config(ui: &AppWindow, state: &State, resolve_default: impl FnOnce() -> Result<String>) -> Result<Settings> {
-    anyhow::ensure!(!ui.get_running() && !ui.get_busy() && !state.exiting
-        && !state.components.busy && !state.devices_pending && ui.get_devices_ready() && ui.get_recovery_ready(),
-        if ui.get_english() { "Wait for audio devices and recovery before starting audio." }
-        else { "پیش از اجرا، منتظر آماده‌شدن دستگاه‌ها و بازیابی صدا بمانید." });
-    anyhow::ensure!(selected_devices_available(ui, state),
-        if ui.get_english() { "The selected audio device is unavailable. Reconnect it, then refresh devices, or select another available device." }
-        else { "دستگاه انتخاب‌شده در دسترس نیست. آن را وصل کنید و دستگاه‌ها را به‌روزرسانی کنید، یا دستگاه دیگری انتخاب کنید." });
-    let mut config = state.settings.clone();
-    if config.mode == 1 && config.output_id.is_empty() {
-        let message = audio_routing::guidance(ui.get_english());
-        let id = resolve_default().context(message)?;
-        // Resolve only this run: the UI and saved preference remain System default.
-        // Full's own routing subsequently makes the cable the Windows default.
-        let output = audio_routing::resolve_output(&config, &state.device_inventory, Some(&id))?;
-        // A remembered cable fallback is re-resolved from fresh hardware evidence
-        // by the worker; it must not masquerade as an explicit user choice.
-        if !audio_routing::selected_cable(&config, &state.device_inventory, &id) { config.output_id = output; }
+
+fn save_source_selection(ui: &AppWindow, state: &mut State) {
+    if let Some(row) = usize::try_from(ui.get_source_index()).ok().and_then(|i| state.sources.get(i)) {
+        if row.id != state.settings.source_id {
+            state.settings.source_id = row.id.clone();
+            state.settings.source_stable_id = state.stable_ids.get(&row.id).cloned();
+            state.save_at = Some(Instant::now());
+            state.run_errors.input = None;
+        }
     }
-    Ok(config)
+    sync_device_availability(ui, state);
+    sync_run_issues(ui, state);
 }
-fn start_audio(ui: &AppWindow, s: &mut State) {
-    read_config(ui, s);
-    log_device_selection("Run requested", s);
-    let config = match prepare_audio_config(ui, s, || {
-        let _com = core_audio::ComScope::new()?;
-        core_audio::default_id(1)
-    }) {
-        Ok(config) => config,
-        Err(error) => {
-            log::error!("Start audio: {error:#}");
-            let message = format!("{error:#}");
-            s.error = Some(message.clone());
-            ui.set_status(message.clone().into());
-            ui.set_audio_error(message.into());
+
+fn source_choice<'a>(ui: &AppWindow, state: &'a State) -> Option<&'a DeviceChoice> {
+    usize::try_from(ui.get_source_index()).ok().and_then(|i| state.sources.get(i))
+}
+
+fn prospective_run_config(ui: &AppWindow, state: &State, origin: RunOrigin) -> Settings {
+    let mut config = state.settings.clone();
+    // A manual Run can confirm the visible first-use suggestion. Logon may
+    // only start the route the user saved previously.
+    if origin != RunOrigin::Startup && config.mode == 1 && config.source_id.is_empty() {
+        if let Some(row) = source_choice(ui, state) {
+            config.source_id = row.id.clone();
+            config.source_stable_id = state.stable_ids.get(&row.id).cloned();
+        }
+    }
+    let target = if origin == RunOrigin::Startup { config.default_volume } else { ui.get_target() };
+    config.target = target.clamp(0, if config.mode == 0 { 100 } else { 200 });
+    config
+}
+
+fn run_available(ui: &AppWindow, state: &State) -> bool {
+    !state.scans.pending() && run_controls_ready(ui, state)
+}
+
+fn run_controls_ready(ui: &AppWindow, state: &State) -> bool {
+    !state.exiting && !ui.get_running() && !ui.get_busy()
+        && state.pending_run.is_none() && state.starting_run.is_none()
+        && !state.components.busy && state.scans.recovery.is_none()
+        && ui.get_devices_ready() && ui.get_recovery_ready() && !ui.get_confirm_recovery_exit()
+        && app_update_allowed(ui, state)
+}
+
+fn report_run_problem(ui: &AppWindow, origin: RunOrigin, message: &str) {
+    log::warn!("Audio Run ({origin:?}) blocked: {message}");
+    ui.set_status(message.into());
+}
+
+fn request_audio_run(ui: &AppWindow, state: &mut State, origin: RunOrigin) -> bool {
+    if !run_available(ui, state) {
+        if !state.exiting && !ui.get_running() && !ui.get_busy() {
+            let english = ui.get_english();
+            let message = if let Some(message) = state.recovery_error.as_deref() {
+                message
+            } else if !state.scans.pending() && !ui.get_devices_ready() {
+                if english { "Device check failed. Select Refresh devices." }
+                else { "بررسی دستگاه‌ها انجام نشد. «به‌روزرسانی دستگاه‌ها» را بزن." }
+            } else if english { "Wait for the current operation to finish, then select Run." }
+            else { "صبر کن کار فعلی تمام شود، بعد «اجرا» را بزن." };
+            report_run_problem(ui, origin, message);
+        }
+        return false;
+    }
+    let config = prospective_run_config(ui, state, origin);
+    if let Err(error) = submit_scan(ui, state, background::Scan::BeforeRun) {
+        log::error!("Run device scan: {error:#}");
+        ui.set_devices_ready(false);
+        ui.set_device_refresh_state(3);
+        state.complete_cable_scan = None;
+        sync_run_issues(ui, state);
+        let message = if ui.get_english() { "Device check failed. Select Refresh devices." }
+            else { "بررسی دستگاه‌ها انجام نشد. «به‌روزرسانی دستگاه‌ها» را بزن." };
+        report_run_problem(ui, origin, message);
+        return false;
+    }
+    state.failed_run_for_refresh = None;
+    state.pending_run = Some(RunRequest { origin, config });
+    ui.set_run_checking(true);
+    ui.set_busy(true);
+    true
+}
+
+fn finish_audio_run(ui: &AppWindow, state: &mut State, osd: &Rc<RefCell<Option<osd::Osd>>>, result: Result<background::DeviceScan>) {
+    let Some(request) = state.pending_run.take() else { return; };
+    ui.set_run_checking(false);
+    if state.exiting { return; }
+    ui.set_busy(false);
+    if !run_controls_ready(ui, state) { return; }
+
+    let origin = request.origin;
+    let current = prospective_run_config(ui, state, origin);
+    if !request.matches_route(&current) {
+        // The result applies only to the route that was requested.
+        log::info!("Audio Run ({origin:?}) canceled because the selected route changed");
+        return;
+    }
+    let scan = match result {
+        Ok(scan) if !scan.incomplete || (
+            (!scan.default_unreadable || !current.output_id.is_empty())
+            && run_validation::evaluate(&current, &scan.devices, scan.cable) == run_validation::Issues::default()
+        ) => scan,
+        result => {
+            match result {
+                Ok(scan) => {
+                    log::warn!("Run device scan returned an incomplete endpoint inventory");
+                    apply_cable_presence(ui, state, scan.cable);
+                    ui.set_device_refresh_state(4);
+                }
+                Err(error) => {
+                    log::error!("Run device scan: {error:#}");
+                    apply_cable_presence(ui, state, background::CablePresence::Unknown);
+                    ui.set_devices_ready(false);
+                    ui.set_device_refresh_state(3);
+                }
+            }
+            state.complete_cable_scan = None;
+            sync_run_issues(ui, state);
+            let message = if ui.get_device_refresh_state() == 4 {
+                if ui.get_english() { "Device check incomplete. Select Refresh devices." }
+                else { "بررسی دستگاه‌ها کامل نشد. «به‌روزرسانی دستگاه‌ها» را بزن." }
+            } else if ui.get_english() { "Device check failed. Select Refresh devices." }
+            else { "بررسی دستگاه‌ها انجام نشد. «به‌روزرسانی دستگاه‌ها» را بزن." };
+            report_run_problem(ui, origin, message);
+            if origin == RunOrigin::Hotkey {
+                notify_audio_failure(ui, osd, "شروع صدا ناموفق بود", "Could not start audio", message);
+            }
             return;
         }
     };
-    log::info!("Audio run configuration: mode={}, source_id={:?}, output_id={:?}, output_resolved_for_run={}, auto_route={}",
-        config.mode, config.source_id, config.output_id,
-        config.output_id != s.settings.output_id, config.auto_route);
-    let data = s.data.clone();
-    match s.engine.start(config, data) {
+    ui.set_inventory_status(inventory_status(&scan));
+    let mut config = current;
+    if config.mode == 1 {
+        config.source_stable_id = scan.stable_ids.get(&config.source_id).cloned();
+    }
+    let shown_source = if origin == RunOrigin::Startup { config.source_id.clone() }
+        else { source_choice(ui, state).map(|row| row.id.clone()).unwrap_or_default() };
+    let issues = run_validation::evaluate(&config, &scan.devices, scan.cable);
+    apply_cable_presence(ui, state, scan.cable);
+    state.complete_cable_scan = (!scan.incomplete).then_some(scan.cable);
+    state.stable_ids = scan.stable_ids;
+    update_device_rows(ui, state, scan.devices, &config.output_id, &shown_source);
+    ui.set_device_refresh_state(if scan.incomplete { 4 } else { 0 });
+    state.run_errors = issues;
+    sync_run_issues(ui, state);
+    if issues != run_validation::Issues::default() {
+        let message = issues.messages(ui.get_english()).into_iter().filter(|message| !message.is_empty()).collect::<Vec<_>>().join(" ");
+        report_run_problem(ui, origin, &message);
+        if origin == RunOrigin::Foreground && dashboard_accepts_notice(ui) {
+            ui.invoke_focus_run_issue();
+        } else if origin == RunOrigin::Hotkey {
+            notify_audio_failure(ui, osd, "شروع صدا ناموفق بود", "Could not start audio", &message);
+        }
+        return;
+    }
+
+    log::info!("Audio run request: mode={}, source_id={:?}, output_id={:?}, auto_route={}, origin={origin:?}",
+        config.mode, config.source_id, config.output_id, config.auto_route);
+    clear_audio_error(ui, state);
+    match state.engine.start(config.clone(), state.data.clone()) {
         Ok(()) => {
+            state.starting_run = Some(RunRequest { origin, config });
+            if origin == RunOrigin::Hotkey { state.hotkey_pending_audio = Some(HotkeyPendingAudio::Start); }
             ui.set_busy(true);
             ui.set_status("Starting audio…".into());
         }
-        Err(e) => {
-            log::error!("Start audio: {e:#}");
-            s.error = Some(format!("{e:#}"));
-            ui.set_status(format!("{e:#}").into());
+        Err(error) => {
+            let message = format!("{error:#}");
+            report_run_problem(ui, origin, &message);
+            ui.set_audio_error(message.into());
         }
     }
 }
-fn exit(ui: &AppWindow, state: &Rc<RefCell<State>>, osd: &Rc<RefCell<Option<osd::Osd>>>) {
+fn exit(ui: &AppWindow, state: &Rc<RefCell<State>>, osd: &Rc<RefCell<Option<osd::Osd>>>, mode: background::ExitMode) {
     let mut s = state.borrow_mut();
     if s.exiting {
         return;
@@ -967,35 +1320,48 @@ fn exit(ui: &AppWindow, state: &Rc<RefCell<State>>, osd: &Rc<RefCell<Option<osd:
         log::info!("Exit requested during component operation; an already launched official installer remains independent");
     }
     s.app_updates.cancel();
+    if s.pending_app_update.take().is_some() {
+        app_update_cancelled(ui);
+    }
     s.exiting = true;
+    cancel_scans(ui, &mut s);
+    s.starting_run = None;
+    s.failed_run_for_refresh = None;
+    s.hotkey_pending_audio = None;
+    ui.set_confirm_recovery_exit(false);
     if let Some(window) = osd.borrow().as_ref() { window.hide(); }
     s.settings.was_running = false;
     ui.set_busy(true);
     // Signal restoration immediately even if a scan/save is ahead of Exit.
     s.engine.stop();
     let engine = std::mem::replace(&mut s.engine, AudioEngine::new());
-    if let Err(std::sync::mpsc::SendError(background::Job::Exit(engine, _, _))) =
+    if let Err(std::sync::mpsc::SendError(background::Job::Exit(engine, _, _, _, _))) =
         s.background.jobs.send(background::Job::Exit(
             engine,
             s.settings.clone(),
             s.data.clone(),
+            mode,
+            !s.update_health.as_ref().is_some_and(update_handoff::HealthProbe::is_candidate),
         ))
     {
         s.engine = engine;
         s.exiting = false;
-        ui.set_busy(false);
+        ui.set_busy(s.engine.awaiting_stop());
         log::error!("Background worker is unavailable; retry Exit app.");
         s.audio_error_presentation = None;
         ui.set_audio_error(if ui.get_english() {
-            "Safe exit failed. Please retry Exit app."
+            "Safe exit failed. Select Exit app again."
         } else {
-            "خروج امن انجام نشد. دوباره گزینهٔ خروج را بزنید."
+            "خروج امن انجام نشد. دوباره «خروج از برنامه» را بزن."
         }.into());
     }
 }
 
 fn run() -> Result<()> {
     let preview_args: Vec<String> = std::env::args().collect();
+    if preview_args.iter().any(|a| a == "--activation-probe") {
+        anyhow::ensure!(cfg!(feature = "activation-probe") && preview_args.get(1).is_some_and(|a| a == "--activation-probe") && preview_args.len() == 4, "Invalid or unavailable activation probe");
+    }
     let popup_preview = preview_args.iter().any(|arg| arg == "--popup-preview");
     let native_preview = popup_preview || preview_args.iter().any(|arg| arg == "--native-window-preview");
     anyhow::ensure!(
@@ -1038,14 +1404,45 @@ fn run() -> Result<()> {
         if preview_args.iter().any(|arg| arg == "--app-update-preview") {
             // Isolated visual fixture: this early-return branch never starts update,
             // settings, audio, registry, or network workers.
-            ui.set_page(6);
-            ui.set_app_latest_version("v1.0.4".into());
+            if preview_value("--page").is_none() { ui.set_page(6); }
+            if preview_args.iter().any(|arg| arg == "--sidebar-collapsed") { ui.set_sidebar_expanded(false); }
+            let version = preview_value("--notice-version").map(String::as_str).unwrap_or("v1.0.6");
+            anyhow::ensure!(version.strip_prefix('v').and_then(app_update::release_notes_url).is_some(), "--notice-version requires a stable v-prefixed version");
+            let version = slint::SharedString::from(version);
+            ui.set_app_latest_version(version.clone());
+            ui.set_app_update_auto_check(true);
+            ui.set_app_update_notice_version(version.clone());
             ui.set_app_update_installable(true);
             ui.on_open_app_release_notes(|| {});
             ui.set_app_update_state(preview_value("--update-state").and_then(|v| v.parse::<i32>().ok()).unwrap_or(3).clamp(0, 11));
             ui.set_app_release_notes_ready(![0, 1, 4].contains(&ui.get_app_update_state()));
             ui.set_app_update_error_kind(preview_value("--update-error").and_then(|v| v.parse::<i32>().ok()).unwrap_or(1).clamp(0, 7));
             ui.set_app_update_progress(0.42);
+            let dismissed = Rc::new(Cell::new(false));
+            let weak = ui.as_weak();
+            let dismissed_on_toggle = dismissed.clone();
+            let version_on_toggle = version.clone();
+            ui.on_set_app_update_auto_check(move |enabled| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_app_update_auto_check(enabled);
+                    ui.set_app_update_notice_version(if enabled && !dismissed_on_toggle.get() { version_on_toggle.clone() } else { "".into() });
+                }
+            });
+            let weak = ui.as_weak();
+            ui.on_dismiss_app_update_notice(move || {
+                dismissed.set(true);
+                if let Some(ui) = weak.upgrade() { ui.set_app_update_notice_version("".into()); }
+            });
+            let weak = ui.as_weak();
+            ui.on_open_app_update_notice(move || {
+                if let Some(ui) = weak.upgrade() {
+                    if matches!(ui.get_app_update_state(), 1 | 5..=7) { return; }
+                    ui.set_app_latest_version(version.clone());
+                    ui.set_app_update_installable(true);
+                    ui.set_app_release_notes_ready(true);
+                    if ui.get_app_update_state() <= 3 { ui.set_app_update_state(3); }
+                }
+            });
             let weak = ui.as_weak();
             ui.on_check_app_update(move || { if let Some(ui) = weak.upgrade() { ui.set_app_update_state(3); ui.set_app_release_notes_ready(true); ui.set_app_update_cancelling(false); } });
             let weak = ui.as_weak();
@@ -1254,6 +1651,12 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let args: Vec<_> = std::env::args().collect();
+    #[cfg(feature = "activation-probe")]
+    let probe = activation_probe::start(&args)?;
+    #[cfg(feature = "activation-probe")]
+    let isolated = probe.is_some();
+    #[cfg(not(feature = "activation-probe"))]
+    let isolated = false;
     let update_health = update_handoff::HealthProbe::from_args(&args, env!("CARGO_PKG_VERSION"))?;
     if args.get(1).is_some_and(|arg| matches!(arg.as_str(), "--ui-smoke" | "--startup-instance-idle-smoke")) {
         // Keep the diagnostic harness from opening a blocking Windows crash dialog.
@@ -1261,7 +1664,19 @@ fn run() -> Result<()> {
         unsafe extern "system" { fn SetErrorMode(mode: u32) -> u32; }
         unsafe { SetErrorMode(0x0002); }
     }
-    let data = if args.get(1).is_some_and(|a| {
+    let probe_owner = if isolated {
+        let instance = Instance::named(&format!("Local\\MaxiSoundSet.Probe.{}", args[2]))?;
+        if !instance.owner { return Ok(()); }
+        #[cfg(feature = "activation-probe")]
+        activation_probe::isolate_desktop(&args[2])?;
+        Some(instance)
+    } else { None };
+    let data = if isolated {
+        let data = std::env::current_exe()?.parent().context("Missing probe directory")?.join(&args[2]);
+        fs::create_dir(&data)?;
+        Settings { output_id: "probe-absent".into(), default_volume: 37, ..Settings::default() }.save(&data)?;
+        data
+    } else if args.get(1).is_some_and(|a| {
         [
             "--diagnose",
             "--components-check",
@@ -1283,7 +1698,8 @@ fn run() -> Result<()> {
     };
     fs::create_dir_all(&data).context("Run Maxi from a writable folder")?;
     let settings = Settings::load(&data);
-    app_log::AppLogger::init(&data, settings.debug_log)?;
+    app_log::AppLogger::init(&data, settings.as_ref().is_ok_and(|s| s.debug_log))?;
+    let settings = settings.context("Could not load Data/settings.json. Keep a copy and restore compatible settings before restarting.")?;
     std::panic::set_hook(Box::new(|info| {
         log::error!(
             "Panic: {info}\n{}",
@@ -1333,10 +1749,13 @@ fn run() -> Result<()> {
     let startup_osd_smoke = args.get(1).is_some_and(|a| matches!(a.as_str(), "--startup-osd-smoke" | "--startup-both-smoke" | "--startup-instance-smoke"));
     let startup_hotkey_smoke = startup_hotkey_smoke || startup_instance_smoke || startup_instance_idle_smoke;
     let startup_smoke = startup_hotkey_smoke || startup_osd_smoke || startup_instance_idle_smoke;
-    let startup_safe_probe = cfg!(debug_assertions) && std::env::var_os("MAXI_SOUNDSET_STARTUP_SAFE_PROBE").is_some();
-    let startup_probe_mode = startup_smoke || startup_safe_probe;
-    let startup_launch = args.get(1).is_some_and(|a| a == "--startup");
-    let instance = if smoke || (startup_smoke && !(startup_instance_smoke || startup_instance_idle_smoke)) { None } else { Some(Instance::new()?) };
+    let startup_safe_probe = !isolated && cfg!(debug_assertions) && std::env::var_os("MAXI_SOUNDSET_STARTUP_SAFE_PROBE").is_some();
+    let startup_probe_mode = startup_smoke || startup_safe_probe || isolated;
+    let launch = Launch::from_startup(args.get(1).map(String::as_str), update_health.is_some());
+    let startup_launch = launch == Launch::Logon;
+    let instance = if isolated {
+        probe_owner
+    } else if smoke || (startup_smoke && !(startup_instance_smoke || startup_instance_idle_smoke)) { None } else { Some(Instance::new()?) };
     if instance.as_ref().is_some_and(|i| !i.owner) {
         return Ok(());
     }
@@ -1356,6 +1775,7 @@ fn run() -> Result<()> {
     ui.set_startup(settings.startup);
     ui.set_startup_active(settings.startup_active);
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_app_update_auto_check(settings.app_update_auto_check);
     ui.set_rust_version(
         env!("MAXI_RUST_VERSION")
             .split_whitespace()
@@ -1372,14 +1792,19 @@ fn run() -> Result<()> {
         // Keep the upgrade outcome visible after the new or restored app starts.
         ui.set_page(6);
         ui.set_app_update_state(7);
+        ui.set_update_verifying(true);
     }
     let state = Rc::new(RefCell::new(State {
         background: background::Background::new(),
-        devices_pending: true,
+        scans: ScanCycle::default(),
+        recovery_routes: Vec::new(),
         conflicts_pending: false,
         exiting: false,
         components: components::Manager::new(&data),
         app_updates: app_update::Manager::new(),
+        app_update_notice: if smoke || startup_probe_mode { app_update::Notice::default() }
+            else { app_update::Notice::load(&data, env!("CARGO_PKG_VERSION")) },
+        pending_app_update: None,
         update_handoff_result: None,
         update_health,
         settings,
@@ -1388,10 +1813,16 @@ fn run() -> Result<()> {
         outputs: vec![],
         sources: vec![],
         device_inventory: vec![],
+        stable_ids: HashMap::new(),
+        complete_cable_scan: None,
+        run_errors: run_validation::Issues::default(),
+        pending_run: None,
+        starting_run: None,
+        failed_run_for_refresh: None,
         history: VecDeque::new(),
         save_at: None,
         error: None,
-        initialization_error: None,
+        recovery_error: None,
         audio_error_presentation: None,
         audio_apps: vec![],
         conflict_scan_at: Instant::now(),
@@ -1406,11 +1837,11 @@ fn run() -> Result<()> {
         let s = state.clone();
         ui.on_startup_changed(move || {
             if let Some(u) = w.upgrade() {
-                if s.borrow().exiting {
+                if s.borrow().exiting || s.borrow().update_health.is_some() {
                     return;
                 }
                 let enabled = u.get_startup();
-                if smoke {
+                if smoke || isolated {
                     s.borrow_mut().settings.startup = enabled;
                     s.borrow_mut().save_at = Some(Instant::now());
                     u.set_startup_message("Verification: no Windows registration changed.".into());
@@ -1443,7 +1874,7 @@ fn run() -> Result<()> {
         let s = state.clone();
         ui.on_end_conflict(move |pid| {
             if let Some(u) = w.upgrade() {
-                if smoke {
+                if smoke || isolated {
                     u.set_conflict_message(
                         "Verification: ending host applications is disabled.".into(),
                     );
@@ -1519,6 +1950,18 @@ fn run() -> Result<()> {
     {
         let w = ui.as_weak();
         let s = state.clone();
+        ui.on_source_selected(move || {
+            if let Some(u) = w.upgrade() {
+                let mut state = s.borrow_mut();
+                if !state.exiting && state.update_health.is_none() && !u.get_busy() && !u.get_running() {
+                    save_source_selection(&u, &mut state);
+                }
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let s = state.clone();
         ui.on_refresh_devices(move || {
             if let Some(u) = w.upgrade() {
                 let mut s = s.borrow_mut();
@@ -1529,20 +1972,27 @@ fn run() -> Result<()> {
     {
         let w = ui.as_weak();
         let s = state.clone();
+        ui.on_replace_route(move || {
+            if let Some(u) = w.upgrade() {
+                request_replacement(&u, &mut s.borrow_mut());
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let s = state.clone();
+        ui.on_run_requested(move || {
+            if let Some(u) = w.upgrade() {
+                request_audio_run(&u, &mut s.borrow_mut(), RunOrigin::Foreground);
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let s = state.clone();
         ui.on_toggle_audio(move || {
             if let Some(u) = w.upgrade() {
-                let mut s = s.borrow_mut();
-                if !audio_toggle_allowed(&u, &s) {
-                    return;
-                }
-                clear_audio_error(&u, &mut s);
-                if u.get_running() {
-                    s.engine.stop();
-                    u.set_busy(true);
-                    u.set_status("Stopping and restoring audio…".into());
-                } else {
-                    start_audio(&u, &mut s);
-                }
+                stop_audio(&u, &mut s.borrow_mut());
             }
         });
     }
@@ -1565,7 +2015,8 @@ fn run() -> Result<()> {
                 let mut s = s.borrow_mut();
                 if s.components.busy { return; }
                 if u.get_running() || u.get_busy() {
-                    u.set_status("Stop audio before installing or updating a driver.".into());
+                    u.set_status(if u.get_english() { "Select Stop before installing or updating VB-CABLE." }
+                        else { "پیش از نصب یا آپدیت VB-CABLE، «توقف» را بزن." }.into());
                     return;
                 }
                 let data = s.data.clone();
@@ -1573,7 +2024,7 @@ fn run() -> Result<()> {
                 u.set_components_busy(true);
                 u.set_component_check_state(0);
                 u.set_components_installing(true);
-                u.set_component_message("".into());
+                u.set_component_install_status(CableInstallStatus::Preparing);
                 u.set_download_progress(0.0);
             }
         });
@@ -1591,7 +2042,7 @@ fn run() -> Result<()> {
                 u.set_components_installing(true);
                 u.set_component_check_state(0);
                 u.set_download_progress(0.0);
-                u.set_component_message(if u.get_english() { "Downloading a fresh official package; setup will not launch." } else { "در حال دریافت دوبارهٔ بستهٔ رسمی؛ نصاب اجرا نمی‌شود." }.into());
+                u.set_component_install_status(CableInstallStatus::Downloading);
             }
         });
     }
@@ -1653,6 +2104,54 @@ fn run() -> Result<()> {
     {
         let w = ui.as_weak();
         let s = state.clone();
+        ui.on_set_app_update_auto_check(move |enabled| {
+            let Some(u) = w.upgrade() else { return; };
+            let mut s = s.borrow_mut();
+            if s.exiting || s.settings.app_update_auto_check == enabled { return; }
+            s.settings.app_update_auto_check = enabled;
+            s.save_at = Some(Instant::now());
+            if !enabled && s.app_updates.checking_automatically() {
+                s.app_updates.cancel();
+            }
+            sync_app_update_notice(&u, &s);
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let s = state.clone();
+        ui.on_dismiss_app_update_notice(move || {
+            let Some(u) = w.upgrade() else { return; };
+            let mut s = s.borrow_mut();
+            if s.exiting || !s.settings.app_update_auto_check { return; }
+            // Dismiss the version the user could see, even across a cache expiry.
+            let shown = u.get_app_update_notice_version();
+            if let Some(version) = shown.strip_prefix('v') {
+                s.settings.dismissed_app_update_versions.push(version.to_owned());
+                s.save_at = Some(Instant::now());
+                sync_app_update_notice(&u, &s);
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let s = state.clone();
+        ui.on_open_app_update_notice(move || {
+            let Some(u) = w.upgrade() else { return; };
+            if smoke || startup_probe_mode { return; }
+            let mut s = s.borrow_mut();
+            if !app_update_allowed(&u, &s) || matches!(u.get_app_update_state(), 1 | 5 | 6) { return; }
+            let Some(version) = s.app_update_notice.visible_version(&s.settings, app_update::unix_seconds()).map(str::to_owned) else { return; };
+            if s.app_updates.select_notice(&version) {
+                u.set_app_latest_version(format!("v{version}").into());
+                u.set_app_update_installable(true);
+                u.set_app_release_notes_ready(s.app_updates.release_notes_url().is_some());
+                if u.get_app_update_state() <= 3 { u.set_app_update_state(3); }
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let s = state.clone();
         ui.on_check_app_update(move || {
             if let Some(u) = w.upgrade() {
                 if smoke {
@@ -1660,16 +2159,7 @@ fn run() -> Result<()> {
                     u.set_app_latest_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
                     return;
                 }
-                let mut s = s.borrow_mut();
-                if !s.exiting && !s.app_updates.busy && s.update_handoff_result.is_none() && u.get_app_update_state() != 7 {
-                    s.app_updates.start(env!("CARGO_PKG_VERSION"));
-                    u.set_app_update_state(1);
-                    u.set_app_latest_version("".into());
-                    u.set_app_update_progress(0.0);
-                    u.set_app_update_installable(false);
-                    u.set_app_release_notes_ready(false);
-                    u.set_app_update_cancelling(false);
-                }
+                if !startup_probe_mode { start_app_update_action(&u, &mut s.borrow_mut(), AppUpdateAction::Check); }
             }
         });
     }
@@ -1678,20 +2168,7 @@ fn run() -> Result<()> {
         let s = state.clone();
         ui.on_install_app_update(move || {
             let Some(u) = w.upgrade() else { return; };
-            let mut s = s.borrow_mut();
-            if smoke || s.exiting || s.app_updates.busy || s.update_handoff_result.is_some() || !u.get_app_update_installable() || u.get_app_update_state() == 7 { return; }
-            if !u.get_recovery_ready() || !u.get_devices_ready() || s.error.is_some() || s.components.busy {
-                app_update_error(&u, "UPD_RECOVERY: audio initialization or recovery is not ready");
-                return;
-            }
-            match s.app_updates.download() {
-                Ok(()) => {
-                    u.set_app_update_progress(0.0);
-                    u.set_app_update_cancelling(false);
-                    u.set_app_update_state(5);
-                }
-                Err(error) => app_update_error(&u, &format!("{error:#}")),
-            }
+            if !smoke && !startup_probe_mode { start_app_update_action(&u, &mut s.borrow_mut(), AppUpdateAction::Install); }
         });
     }
     {
@@ -1700,7 +2177,9 @@ fn run() -> Result<()> {
         ui.on_cancel_app_update(move || {
             let Some(u) = w.upgrade() else { return; };
             let mut s = s.borrow_mut();
-            if s.app_updates.busy && s.update_handoff_result.is_none() && u.get_app_update_state() != 7 {
+            if s.pending_app_update.take().is_some() {
+                app_update_cancelled(&u);
+            } else if s.app_updates.busy && !s.app_updates.checking_automatically() && app_update_allowed(&u, &s) {
                 s.app_updates.cancel();
                 u.set_app_update_cancelling(true);
             }
@@ -1713,16 +2192,29 @@ fn run() -> Result<()> {
         let osd = osd.clone();
         ui.on_exit_app(move || {
             if let Some(u) = w.upgrade() {
-                exit(&u, &s, &osd);
+                if u.get_recovery_exit_available() {
+                    u.set_confirm_recovery_exit(true);
+                } else {
+                    exit(&u, &s, &osd, background::ExitMode::User);
+                }
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let s = state.clone();
+        let osd = osd.clone();
+        ui.on_preserve_recovery_exit(move || {
+            if let Some(u) = w.upgrade() {
+                if u.get_recovery_exit_available() && u.get_confirm_recovery_exit() {
+                    exit(&u, &s, &osd, background::ExitMode::PreserveRecovery);
+                }
             }
         });
     }
     ui.show()?;
     window_repaint::after_show(&ui);
-    state
-        .borrow()
-        .background
-        .submit(background::Job::Initialize(data.clone()))?;
+    start_device_discovery(&ui, &mut state.borrow_mut(), launch, !smoke && !startup_probe_mode)?;
     if !smoke && !startup_probe_mode && state.borrow().update_health.is_none() {
         state.borrow().background.submit(background::Job::Startup(
             state.borrow().settings.startup,
@@ -1792,7 +2284,7 @@ fn run() -> Result<()> {
     }
     {
         let native = native.clone();
-        let smoke = smoke;
+        let smoke = smoke || isolated;
         ui.window().on_close_requested(move || {
             if smoke || native
                 .borrow()
@@ -1823,6 +2315,7 @@ fn run() -> Result<()> {
     let log_revision = std::cell::Cell::new(u64::MAX);
     let tray_retry = std::cell::Cell::new(Instant::now() - Duration::from_secs(5));
     let audio_diagnostics = RefCell::new(audio_engine::DiagnosticTransitions::default());
+
     {
         let w = ui.as_weak();
         let native = native.clone();
@@ -1834,6 +2327,8 @@ fn run() -> Result<()> {
         let startup_smoke_probe = startup_smoke_probe.clone();
         let startup_safe_probe = startup_safe_probe;
         let data = data.clone();
+
+        let initial_scan_published = Cell::new(false);
         timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(100),
@@ -1841,7 +2336,7 @@ fn run() -> Result<()> {
                 let Some(u) = w.upgrade() else {
                     return;
                 };
-                if startup_probe_mode && !startup_smoke_finished.get() && startup_smoke_started.elapsed() >= Duration::from_secs(20) {
+                if !isolated && startup_probe_mode && !startup_smoke_finished.get() && startup_smoke_started.elapsed() >= Duration::from_secs(20) {
                     startup_smoke_finished.set(true);
                     let osd_ready = !startup_osd_smoke || osd.borrow().is_some();
                     let (shell_callback, hotkey_callback, osd_visible) = startup_smoke_probe.get();
@@ -1853,11 +2348,11 @@ fn run() -> Result<()> {
                 }
                 if native.borrow().is_none() && tray_retry.get().elapsed() >= Duration::from_secs(5) {
                     tray_retry.set(Instant::now());
-                    match native_tray::Tray::new() {
+                    match native_tray::Tray::create(isolated) {
                         Ok(mut tray) => {
-                            let failures = if (smoke || startup_smoke) && !startup_hotkey_smoke { Vec::new() } else { tray.register_hotkeys(&s.borrow().settings.hotkeys) };
+                            let failures = if isolated || (smoke || startup_smoke) && !startup_hotkey_smoke { Vec::new() } else { tray.register_hotkeys(&s.borrow().settings.hotkeys) };
                             for (index, error) in &failures { log::error!("Global shortcut {index} registration failed: {error}"); }
-                            if startup_probe_mode {
+                            if startup_probe_mode && !isolated {
                                 let (shell_callback, hotkey_callback) = tray.probe_callback_messages(startup_hotkey_smoke);
                                 startup_smoke_probe.set((shell_callback, hotkey_callback, false));
                                 log::info!("Startup callback probe: shell={shell_callback}, hotkey={hotkey_callback}");
@@ -1888,7 +2383,7 @@ fn run() -> Result<()> {
                         }
                     }
                 }
-                if tray_retry.get().elapsed() >= Duration::from_secs(5) {
+                if !isolated && tray_retry.get().elapsed() >= Duration::from_secs(5) {
                     if let Some(tray) = native.borrow_mut().as_mut() {
                         if !tray.is_registered() { tray_retry.set(Instant::now()); if let Err(e) = tray.register() { log::warn!("Retry tray registration: {e:#}"); } }
                     }
@@ -1903,11 +2398,11 @@ fn run() -> Result<()> {
                 let actions: Vec<_> = native.borrow().as_ref().and_then(|tray| tray.events.as_ref()).map(|events| events.try_iter().collect()).unwrap_or_default();
                 for action in actions {
                     match action {
-                        native_tray::Action::Show => show(&u),
+                        native_tray::Action::Show => { s.borrow_mut().scans.request(Instant::now()); show(&u); }
                         native_tray::Action::Repaint => { if u.window().is_visible() { window_repaint::full_redraw(u.window()); } }
                         native_tray::Action::FitWindow => { if u.window().is_visible() { window_repaint::fit_native_work_area(); } }
                         native_tray::Action::Pause => u.invoke_toggle_pause(),
-                        native_tray::Action::Start => handle_tray_start(&u, &s),
+                        native_tray::Action::Start => { request_audio_run(&u, &mut s.borrow_mut(), RunOrigin::Tray); }
                         native_tray::Action::Hotkey(index) => handle_hotkey(&u, &s, &osd, index),
                         native_tray::Action::ScrollTarget { steps, x, y, windows_mode } => handle_tray_scroll(&u, &s, &osd, windows_mode, steps, (x, y)),
                         native_tray::Action::CapturedHotkey(index, vk, modifiers) => accept_captured_hotkey(&u, &s, &native, index, vk, modifiers),
@@ -1919,12 +2414,16 @@ fn run() -> Result<()> {
                                 u.invoke_config_changed();
                             }
                         }
-                        native_tray::Action::Exit => {
+                        native_tray::Action::Exit | native_tray::Action::SafeExit => {
                             // The installer may repost Exit while waiting. Keep draining
                             // the background result after the first request starts shutdown.
                             let already_exiting = s.borrow().exiting;
                             if !already_exiting {
-                                u.invoke_exit_app();
+                                if matches!(action, native_tray::Action::SafeExit) {
+                                    exit(&u, &s, &osd, background::ExitMode::Cooperative);
+                                } else {
+                                    u.invoke_exit_app();
+                                }
                                 return;
                             }
                         }
@@ -1936,36 +2435,72 @@ fn run() -> Result<()> {
                     }
                 }
                 let mut s = s.borrow_mut();
-                let events: Vec<_> = s.background.events.try_iter().collect();
+                let mut exit_recovery_failed = false;
+                let mut events = Vec::new();
+                let disconnected = loop {
+                    match s.background.events.try_recv() {
+                        Ok(event) => events.push(event),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break false,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
+                    }
+                };
+                // A notification later in the same UI tick invalidates a
+                // queued observation before it can rebind preferences or Run.
+                if events.iter().any(|e| matches!(e, background::Event::TopologyChanged)) && !s.exiting {
+                    s.scans.topology_changed(Instant::now());
+                }
                 for event in events {
                     match event {
-                        background::Event::Initialized(result) => {
-                            apply_initialization_result(&u, &mut s, result);
+                        background::Event::Initialized(id, result) => {
+                            finish_initialization(&u, &mut s, id, result, Instant::now());
                         }
-                        background::Event::Devices(result) => {
-                            apply_device_result(&u, &mut s, result);
+                        background::Event::Devices(id, result) => {
+                            if finish_scan(&u, &mut s, &osd, id, result) { initial_scan_published.set(true); }
                         }
+                        background::Event::TopologyChanged => (),
                         background::Event::Conflicts(result) => { s.conflicts_pending = false; apply_conflicts(&u, &mut s, result); }
                         background::Event::Startup(enabled, result) => { match result { Ok(()) => { u.set_startup(enabled);
                                     if s.settings.startup != enabled { s.settings.startup = enabled; s.save_at = Some(Instant::now()); } u.set_startup_message(if u.get_english() { "Startup preference applied." } else { "تنظیم اجرای استارت‌آپ اعمال شد." }.into()); }, Err(e) => { log::error!("Windows startup: {e:#}"); u.set_startup(s.settings.startup); u.set_startup_message(format!("{e:#}").into()); } } }
                         background::Event::Saved(result) => { if let Err(e) = result { log::error!("Settings: {e:#}"); } }
-                        background::Event::Exited(engine, result) => {
+                        background::Event::Exited(engine, mode, result) => {
                             s.engine = engine;
                             match result {
-                                Ok(()) => { let _ = slint::quit_event_loop(); return; }
+                                Ok(_) => { let _ = slint::quit_event_loop(); return; }
                                 Err(e) => {
                                     log::error!("Safe exit failed: {e:#}");
-                                    let message = if u.get_english() {
-                                        "Safe exit could not be verified. Check the audio output and access to the data folder, then retry Exit app."
-                                    } else {
-                                        "خروج امن تأیید نشد. اتصال خروجی صدا و دسترسی به پوشهٔ داده‌ها را بررسی کنید و دوباره گزینهٔ خروج را بزنید."
-                                    };
                                     s.exiting = false;
-                                    s.error = Some(message.into());
-                                    s.audio_error_presentation = None;
-                                    u.set_busy(false);
-                                    u.set_status(message.into());
-                                    u.set_audio_error(message.into());
+                                    s.scans.request(Instant::now());
+                                    startup_resume.set(false);
+                                    u.set_busy(s.engine.awaiting_stop());
+                                    u.set_recovery_exit_available(false);
+                                    if let Some(pending) = e.downcast_ref::<background::PendingRecovery>() {
+                                        exit_recovery_failed = true;
+                                        s.recovery_routes.clone_from(&pending.routes);
+                                        u.set_can_replace_route(!s.recovery_routes.is_empty());
+                                        u.set_recovery_index(0);
+                                        present_recovery_failure(&u, &mut s, recovery_notice(u.get_english(), true));
+                                        u.set_recovery_detail(recovery_detail(u.get_english(), pending).into());
+                                        if mode != background::ExitMode::Cooperative {
+                                            u.set_recovery_exit_available(true);
+                                            u.set_confirm_recovery_exit(true);
+                                        }
+                                    } else {
+                                        let message = if s.engine.awaiting_stop() {
+                                            if u.get_english() {
+                                                "Exit timed out. Select Exit app again after audio stops."
+                                            } else {
+                                                "مهلت خروج تمام شد. پس از توقف صدا، دوباره «خروج از برنامه» را بزن."
+                                            }
+                                        } else if u.get_english() {
+                                            "Safe exit could not be verified. Check the app log, then select Exit app again."
+                                        } else {
+                                            "خروج امن تایید نشد. گزارش برنامه را ببین و دوباره «خروج از برنامه» را بزن."
+                                        };
+                                        s.error = Some(message.into());
+                                        s.audio_error_presentation = None;
+                                        u.set_status(message.into());
+                                        u.set_audio_error(message.into());
+                                    }
                                     show(&u);
                                 }
                             }
@@ -1973,23 +2508,18 @@ fn run() -> Result<()> {
                     }
                 }
                 if s.exiting { return; }
+                if disconnected { worker_disconnected(&u, &mut s); }
                 if startup_resume.get()
-                    && u.get_devices_ready()
-                    && u.get_recovery_ready()
-                    && !u.get_running()
-                    && !u.get_busy()
-                    && !s.components.busy
+                    && !s.scans.pending()
+                    && s.scans.recovery.is_none()
                 {
                     startup_resume.set(false);
-                    log::info!("Windows startup: resuming the last active audio configuration");
-                    let default_volume = s.settings.default_volume;
-                    s.settings.target = default_volume;
-                    u.set_target(default_volume);
-                    start_audio(&u, &mut s);
+                    request_audio_run(&u, &mut s, RunOrigin::Startup);
                 }
-                if s.conflict_scan_at.elapsed() >= Duration::from_secs(5) {
+                if !isolated && s.conflict_scan_at.elapsed() >= Duration::from_secs(5) {
                     update_conflicts(&u, &mut s);
                 }
+                let mut refresh_after_stop = false;
                 for event in s.engine.poll() {
                     match event {
                         AudioEvent::PhysicalOutput(id) => {
@@ -1997,6 +2527,18 @@ fn run() -> Result<()> {
                             s.save_at = Some(Instant::now());
                         }
                         AudioEvent::Started => {
+                            if let Some(run) = s.starting_run.take() {
+                                if run.origin == RunOrigin::Startup {
+                                    s.settings.target = run.config.target;
+                                    u.set_target(run.config.target);
+                                    s.save_at = Some(Instant::now());
+                                }
+                                if run.config.mode == 1 && s.settings.source_id != run.config.source_id {
+                                    s.settings.source_id = run.config.source_id;
+                                    s.settings.source_stable_id = s.stable_ids.get(&s.settings.source_id).cloned();
+                                    s.save_at = Some(Instant::now());
+                                }
+                            }
                             let from_hotkey = s.hotkey_pending_audio == Some(HotkeyPendingAudio::Start);
                             if from_hotkey { s.hotkey_pending_audio = None; }
                             u.set_running(true);
@@ -2009,26 +2551,57 @@ fn run() -> Result<()> {
                             if from_hotkey { notify_action(&u, &osd, osd::NoticeIcon::Play, "صدا آماده است", "Audio started", "پردازش صدا با موفقیت آغاز شد.", "Audio processing is ready."); }
                         }
                         AudioEvent::Stopped => {
+                            s.starting_run = None;
+                            let was_running = u.get_running();
+                            // Active scans keep the live route untouched. Recheck
+                            // deferred preference bindings after a real stop.
+                            refresh_after_stop |= was_running;
                             let from_hotkey = s.hotkey_pending_audio == Some(HotkeyPendingAudio::Stop);
                             if from_hotkey { s.hotkey_pending_audio = None; }
                             u.set_running(false);
                             u.set_busy(false);
                             u.set_paused(false);
-                            if s.settings.was_running {
+                            if !u.get_recovery_ready() && !exit_recovery_failed {
+                                s.scans.recover_after_stop(Instant::now());
+                            }
+                            if was_running && s.settings.was_running {
                                 s.settings.was_running = false;
                                 s.save_at = Some(Instant::now());
                             }
-                            if from_hotkey { notify_action(&u, &osd, osd::NoticeIcon::Stop, "صدا متوقف شد", "Audio stopped", "دستگاه صوتی بازگردانی شد.", "The audio device has been restored."); }
+                            if from_hotkey && u.get_recovery_ready() {
+                                notify_action(&u, &osd, osd::NoticeIcon::Stop, "صدا متوقف شد", "Audio stopped", "دستگاه صوتی بازگردانی شد.", "The audio device has been restored.");
+                            }
                         }
-                        AudioEvent::Error(e) | AudioEvent::RestoreWarning(e) => {
-                            present_audio_failure(&u, &mut s, &osd, e, None);
+                        AudioEvent::Error(e) => {
+                            if !exit_recovery_failed {
+                                refresh_after_stop |= u.get_busy() && !u.get_running();
+                                s.failed_run_for_refresh = s.starting_run.as_ref()
+                                    .filter(|run| run.origin == RunOrigin::Foreground).cloned();
+                                present_audio_failure(&u, &mut s, &osd, e, None);
+                            }
+                        }
+                        AudioEvent::RestoreWarning(e) => {
+                            log::warn!("{e}");
+                            mark_stop_recovery_pending(&u, &mut s);
+                            if s.starting_run.is_none() {
+                                show(&u);
+                            }
                         }
                         AudioEvent::DeviceInvalidated(e) => {
-                            let presentation = AudioErrorPresentation::DeviceInvalidated { english: u.get_english() };
-                            present_audio_failure(&u, &mut s, &osd, e, Some(presentation));
+                            refresh_after_stop = true;
+                            if !exit_recovery_failed {
+                                s.failed_run_for_refresh = s.starting_run.as_ref()
+                                    .filter(|run| run.origin == RunOrigin::Foreground).cloned();
+                                let presentation = AudioErrorPresentation::DeviceInvalidated { english: u.get_english() };
+                                present_audio_failure(&u, &mut s, &osd, e, Some(presentation));
+                            }
                         }
                     }
                 }
+                if refresh_after_stop && !exit_recovery_failed {
+                    s.scans.request(Instant::now());
+                }
+                flush_scan(&u, &mut s, Instant::now());
                 for event in s.components.poll() {
                     match event {
                         components::Event::Metadata(m) => {
@@ -2036,37 +2609,57 @@ fn run() -> Result<()> {
                             u.set_update_available(m.confirmed_pack > 0 && m.latest > m.confirmed_pack);
                         }
                         components::Event::Progress(p) => u.set_download_progress(p),
-                        components::Event::Message(m) => u.set_component_message(m.into()),
-                        components::Event::CheckFinished { installed, outcome } => {
-                            finish_component_check(&u, installed, outcome);
-                            if let Err(e) = refresh(&u, &mut s) {
-                                log::error!("Refresh after components check: {e:#}");
-                            }
+                        components::Event::InstallStatus(status) => u.set_component_install_status(status),
+                        components::Event::CheckFinished(outcome) => {
+                            finish_component_check(&u, outcome);
+                            s.scans.request(Instant::now());
                         }
-                        components::Event::Done(found) => {
+                        components::Event::Done => {
                             u.set_components_busy(false);
                             u.set_components_installing(false);
-                            u.set_cable_installed(found);
-                            if let Err(e) = refresh(&u, &mut s) {
-                                log::error!("Refresh after components check: {e:#}");
-                            }
+                            s.scans.request(Instant::now());
                         }
                         components::Event::Error(e) => component_error(&u, e),
                         components::Event::Downloaded => {
                             u.set_components_busy(false);
                             u.set_components_installing(false);
-                            u.set_component_message(if u.get_english() { "Fresh package verified and saved. Choose Install / repair to launch setup." } else { "بستهٔ تازه تأیید و ذخیره شد. برای اجرای نصاب، نصب / ترمیم را بزن." }.into());
+                            u.set_component_install_status(CableInstallStatus::Saved);
                         }
                     }
                 }
+                let automatic = s.app_updates.checking_automatically();
                 for event in s.app_updates.poll() {
+                    if automatic && !s.settings.app_update_auto_check { continue; }
                     match event {
                         app_update::Event::Found { version, update_available } => {
-                            u.set_app_release_notes_ready(s.app_updates.release_notes_url().is_some());
-                            u.set_app_latest_version(version.into());
-                            u.set_app_update_installable(update_available);
-                            u.set_app_update_cancelling(false);
-                            u.set_app_update_state(if update_available { 3 } else { 2 });
+                            if !automatic { show_app_update_release(&u, &version, update_available); }
+                            let cache = s.app_update_notice.confirmed(update_available.then_some(version), Instant::now(), app_update::unix_seconds());
+                            save_app_update_notice(&s, cache);
+                        }
+                        app_update::Event::CheckFailed(error) => {
+                            let message = error.message();
+                            if automatic {
+                                log::warn!("Automatic application update check: {message}");
+                            } else {
+                                app_update_error(&u, &message);
+                            }
+                            match error {
+                                app_update::CheckError::Definitive(_) => {
+                                    let cache = s.app_update_notice.confirmed(None, Instant::now(), app_update::unix_seconds());
+                                    save_app_update_notice(&s, cache);
+                                }
+                                app_update::CheckError::Unavailable(_) => {
+                                    s.app_update_notice.retry_later(Instant::now(), &error);
+                                }
+                            }
+                        }
+                        app_update::Event::SelectionInvalidated { version, error } => {
+                            if let Some(cache) = s.app_update_notice.unavailable(&version, app_update::unix_seconds()) {
+                                save_app_update_notice(&s, cache);
+                            }
+                            u.set_app_update_installable(false);
+                            u.set_app_release_notes_ready(false);
+                            app_update_error(&u, &error);
                         }
                         app_update::Event::Error(error) => {
                             app_update_error(&u, &error);
@@ -2076,9 +2669,7 @@ fn run() -> Result<()> {
                             if !u.get_app_update_cancelling() { u.set_app_update_state(if progress >= 1.0 { 6 } else { 5 }); }
                         }
                         app_update::Event::Cancelled => {
-                            u.set_app_update_cancelling(false);
-                            u.set_app_update_progress(0.0);
-                            u.set_app_update_state(8);
+                            if !automatic { app_update_cancelled(&u); }
                         }
                         app_update::Event::Downloaded(installer) => {
                             if s.exiting {
@@ -2097,6 +2688,17 @@ fn run() -> Result<()> {
                         }
                     }
                 }
+                sync_app_update_notice(&u, &s);
+                if !s.app_updates.busy {
+                    if let Some(action) = s.pending_app_update.take() {
+                        start_app_update_action(&u, &mut s, action);
+                    } else if !smoke && !startup_probe_mode && s.settings.app_update_auto_check
+                        && initial_scan_published.get() && app_update_allowed(&u, &s)
+                        && s.app_update_notice.due(Instant::now())
+                    {
+                        s.app_updates.start(env!("CARGO_PKG_VERSION"), true);
+                    }
+                }
                 let handoff = s.update_handoff_result.as_ref().and_then(|rx| match rx.try_recv() {
                     Ok(result) => Some(result),
                     Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -2105,17 +2707,23 @@ fn run() -> Result<()> {
                 if let Some(result) = handoff {
                     s.update_handoff_result = None;
                     match result {
-                        Ok(probe) => s.update_health = Some(probe),
+                        Ok(probe) => {
+                            s.update_health = Some(probe);
+                            u.set_update_verifying(true);
+                        }
                         Err(error) => app_update_error(&u, &format!("{error:#}")),
                     }
                 }
-                let ready_for_health = u.get_recovery_ready() && u.get_devices_ready() && s.error.is_none() && !s.exiting;
+                // A fresh successful scan and verified recovery establish
+                // idle startup health. The user may legitimately have no
+                // connected playback device or need to reselect a preference.
+                let ready_for_health = !s.scans.pending() && s.scans.recovery.is_none() && u.get_recovery_ready() && u.get_devices_ready()
+                    && u.get_device_refresh_state() != 4 && s.error.is_none() && !s.exiting;
                 let mut retire_probe = false;
                 if let Some(probe) = s.update_health.as_mut() {
                     if ready_for_health {
                         if let Err(error) = probe.acknowledge(env!("CARGO_PKG_VERSION")) {
                             app_update_error(&u, &format!("UPD_HANDOFF: startup acknowledgement failed: {error:#}"));
-                            retire_probe = true;
                         }
                     }
                     match probe.poll_result() {
@@ -2139,8 +2747,11 @@ fn run() -> Result<()> {
                         }
                     }
                 }
-                if retire_probe { s.update_health = None; }
-                if s.save_at
+                if retire_probe {
+                    s.update_health = None;
+                    u.set_update_verifying(false);
+                }
+                if s.update_health.is_none() && s.save_at
                     .is_some_and(|i| i.elapsed() > Duration::from_millis(600))
                 {
                     let _ = s.background.submit(background::Job::Save(s.settings.clone(), s.data.clone()));
@@ -2287,17 +2898,18 @@ fn run() -> Result<()> {
             },
         );
     }
+    #[cfg(feature = "activation-probe")]
+    let probe_timer = probe.map(|probe| probe.run(&ui, &state, &native));
     let activation_timer = slint::Timer::default();
     if let Some(i) = instance.as_ref() {
         let event = i.event;
+        let s = state.clone();
         let w = ui.as_weak();
         activation_timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(200),
             move || {
-                if unsafe { windows::Win32::System::Threading::WaitForSingleObject(event, 0) }.0
-                    == 0
-                {
+                if activation_received(event, &mut s.borrow_mut(), Instant::now()) {
                     if let Some(u) = w.upgrade() {
                         show(&u);
                     }
@@ -2313,10 +2925,10 @@ fn run() -> Result<()> {
         let osd = osd.clone();
         let directory = data.clone();
         let step = Rc::new(RefCell::new(0));
-        let cable_before_warning = std::cell::Cell::new(false);
+        let cable_before_warning = std::cell::Cell::new(0);
         smoke_timer.start(slint::TimerMode::Repeated, Duration::from_millis(1600), move || { let Some(u) = w.upgrade() else { return; }; let mut step = step.borrow_mut(); log::info!("UI smoke step {step}"); let result = (|| -> Result<()> { match *step {
-        0 => { anyhow::ensure!(u.get_devices_ready() && u.get_recovery_ready(), "Startup initialization did not finish"); anyhow::ensure!(u.get_sidebar_brand_text() == "مکسی سَوندسِت" && u.get_log_label() == "لاگ" && u.get_gain_label() == "بهره صدا", "Persian localization labels changed"); cable_before_warning.set(u.get_cable_installed()); u.set_cable_installed(false); anyhow::ensure!(u.get_cable_warning_visible(), "Missing cable warning absent"); snapshot_png(&u, &directory.join("Cable-Warning-FA.png"))?; anyhow::ensure!(u.get_sidebar_on_right(), "Persian sidebar is not on the right"); snapshot_png(&u, &directory.join("Sound-FA.png"))?; },
-        1 => { u.set_english(true); u.invoke_config_changed(); anyhow::ensure!(u.get_sidebar_brand_text() == "MAXI\nSOUNDSET" && u.get_log_label() == "Log" && u.get_gain_label() == "GAIN", "English localization labels changed"); anyhow::ensure!(u.get_outputs().row_data(0).unwrap() == "System default", "Default output label did not translate"); u.set_page(1); }, 2 => { anyhow::ensure!(!u.get_sidebar_on_right(), "English sidebar did not move left"); snapshot_png(&u, &directory.join("Components.png"))?; u.set_cable_installed(cable_before_warning.get()); },
+        0 => { anyhow::ensure!(u.get_devices_ready() && u.get_recovery_ready(), "Startup initialization did not finish"); anyhow::ensure!(u.get_sidebar_brand_text() == "مکسی سَوندسِت" && u.get_log_label() == "گزارش فعالیت" && u.get_gain_label() == "بهره صدا", "Persian localization labels changed"); cable_before_warning.set(u.get_cable_presence()); u.set_cable_presence(3); anyhow::ensure!(u.get_cable_warning_visible(), "Missing cable warning absent"); snapshot_png(&u, &directory.join("Cable-Warning-FA.png"))?; anyhow::ensure!(u.get_sidebar_on_right(), "Persian sidebar is not on the right"); snapshot_png(&u, &directory.join("Sound-FA.png"))?; },
+        1 => { u.set_english(true); u.invoke_config_changed(); anyhow::ensure!(u.get_sidebar_brand_text() == "MAXI\nSOUNDSET" && u.get_log_label() == "Log" && u.get_gain_label() == "GAIN", "English localization labels changed"); anyhow::ensure!(u.get_outputs().row_data(0).unwrap() == "System default", "Default output label did not translate"); u.set_page(1); }, 2 => { anyhow::ensure!(!u.get_sidebar_on_right(), "English sidebar did not move left"); snapshot_png(&u, &directory.join("Components.png"))?; u.set_cable_presence(cable_before_warning.get()); },
         3 => u.set_page(2), 4 => snapshot_png(&u, &directory.join("Log.png"))?,
         5 => { u.set_page(0); u.invoke_enter_target_text("0".into()); anyhow::ensure!(u.get_target()==0 && u.get_exact_target_text()=="0"); },
         6 => { u.invoke_enter_target_text("200".into()); anyhow::ensure!(u.get_exact_target_text()=="100", "Windows exact field retained rejected boost"); anyhow::ensure!(u.get_target() == 100 && !u.get_volume_notice().is_empty(), "Windows boost was not rejected"); u.set_volume_notice("".into()); native_tray::post_own_close()?; },
@@ -2324,28 +2936,28 @@ fn run() -> Result<()> {
         8 => { anyhow::ensure!(u.window().is_visible(), "Native tray action did not restore the window"); snapshot_png(&u, &directory.join("Sound-EN.png"))?; u.invoke_preview_menu(); },
         9 => { snapshot_png(&u, &directory.join("Menu.png"))?; u.invoke_close_preview_menu(); u.set_page(0); },
         10 => { snapshot_png(&u, &directory.join("Sound-Profiles-EN.png"))?; u.set_profile(0); u.invoke_config_changed(); anyhow::ensure!(u.get_profile() == 0); u.set_english(false); },
-        11 => { anyhow::ensure!(Settings::load(&directory).profile == 0, "System profile was not saved"); snapshot_png(&u, &directory.join("Sound-Profiles-FA.png"))?; u.set_profile(1); u.invoke_config_changed(); u.set_sidebar_expanded(false); u.set_page(0); },
+        11 => { anyhow::ensure!(Settings::load(&directory)?.profile == 0, "System profile was not saved"); snapshot_png(&u, &directory.join("Sound-Profiles-FA.png"))?; u.set_profile(1); u.invoke_config_changed(); u.set_sidebar_expanded(false); u.set_page(0); },
         12 => { snapshot_png(&u, &directory.join("Collapsed.png"))?; u.set_sidebar_expanded(true); u.set_mode(1); u.invoke_enter_target_text("200".into()); u.set_page(0); u.invoke_config_changed(); anyhow::ensure!(u.get_target()==200, "Full mode cannot select 200"); },
-        13 => { anyhow::ensure!(!u.get_enhancement_hint_visible(), "Virtual cable mode retained the switch-mode hint"); anyhow::ensure!(u.get_exact_target_text()=="200","Full exact field differs from target"); snapshot_png(&u, &directory.join("Sound-Profiles-Full-FA.png"))?; anyhow::ensure!(Settings::load(&directory).profile == 1, "Gentle profile was not saved"); u.invoke_preview_routing_help(); },
+        13 => { anyhow::ensure!(!u.get_enhancement_hint_visible(), "Virtual cable mode retained the switch-mode hint"); anyhow::ensure!(u.get_exact_target_text()=="200","Full exact field differs from target"); snapshot_png(&u, &directory.join("Sound-Profiles-Full-FA.png"))?; anyhow::ensure!(Settings::load(&directory)?.profile == 1, "Gentle profile was not saved"); u.invoke_preview_routing_help(); },
 
         14 => { snapshot_png(&u, &directory.join("Routing-Help-FA.png"))?; u.invoke_close_routing_help(); window_repaint::resize_logically(u.window(), 1120., 760.); u.set_page(4); u.set_leveling(false); u.set_intensity(2); u.set_treble_smoothing(false); u.set_target(0); u.invoke_config_changed(); u.set_startup(false); u.invoke_startup_changed(); u.set_startup(true); u.invoke_startup_changed(); u.set_startup_active(true); u.invoke_config_changed(); },
-        15 => { let saved = Settings::load(&directory); anyhow::ensure!(!saved.leveling && saved.intensity == 2 && !saved.treble_smoothing && saved.target == 0 && saved.profile == 1 && saved.startup && saved.startup_active, "Independent features/intensity/smoothing/startup settings did not persist"); u.invoke_scroll_settings_to(0.); snapshot_png(&u, &directory.join("Settings-FA-Top-Min.png"))?; u.set_english(true); u.invoke_config_changed(); snapshot_png(&u, &directory.join("Settings-EN-Top-Min.png"))?; u.set_english(false); u.invoke_config_changed(); u.invoke_scroll_settings_to(500.); },
-        16 => { snapshot_png(&u, &directory.join("Settings-Shortcuts-FA-Min.png"))?; u.set_english(true); u.invoke_config_changed(); snapshot_png(&u, &directory.join("Settings-Shortcuts-EN-Min.png"))?; u.set_english(false); u.invoke_config_changed(); u.invoke_scroll_settings_to(0.); anyhow::ensure!(Settings::load(&directory).profile == 1 && !u.get_leveling(), "Settings changed during shortcut visual verification"); u.invoke_choose_profile(6); u.set_page(6); },
+        15 => { let saved = Settings::load(&directory)?; anyhow::ensure!(!saved.leveling && saved.intensity == 2 && !saved.treble_smoothing && saved.target == 0 && saved.profile == 1 && saved.startup && saved.startup_active, "Independent features/intensity/smoothing/startup settings did not persist"); u.invoke_scroll_settings_to(0.); snapshot_png(&u, &directory.join("Settings-FA-Top-Min.png"))?; u.set_english(true); u.invoke_config_changed(); snapshot_png(&u, &directory.join("Settings-EN-Top-Min.png"))?; u.set_english(false); u.invoke_config_changed(); u.invoke_scroll_settings_to(500.); },
+        16 => { snapshot_png(&u, &directory.join("Settings-Shortcuts-FA-Min.png"))?; u.set_english(true); u.invoke_config_changed(); snapshot_png(&u, &directory.join("Settings-Shortcuts-EN-Min.png"))?; u.set_english(false); u.invoke_config_changed(); u.invoke_scroll_settings_to(0.); anyhow::ensure!(Settings::load(&directory)?.profile == 1 && !u.get_leveling(), "Settings changed during shortcut visual verification"); u.invoke_choose_profile(6); u.set_page(6); },
         17 => { anyhow::ensure!(u.get_app_version() == env!("CARGO_PKG_VERSION"), "About version mismatch"); u.invoke_check_app_update(); anyhow::ensure!(u.get_app_update_state() == 2 && u.get_app_latest_version() == format!("v{}", env!("CARGO_PKG_VERSION")), "About current-version state failed"); snapshot_png(&u, &directory.join("About-FA.png"))?; u.set_app_update_state(4); u.set_app_latest_version("verification network error".into()); snapshot_png(&u, &directory.join("About-Update-Error-FA.png"))?; u.set_english(true); u.set_app_update_state(3); u.set_app_latest_version("v1.0.3".into()); },
         18 => { snapshot_png(&u, &directory.join("About-EN.png"))?; u.set_english(false); u.set_page(5); u.invoke_refresh_conflicts(); },
         19 => { snapshot_png(&u, &directory.join("Conflicts-FA.png"))?; u.set_conflicts(Rc::new(VecModel::from(vec![ConflictRow { pid: 12345, name: "FxSound · verification preview".into(), exe: "FxSound.exe".into() }])).into()); },
         20 => { snapshot_png(&u, &directory.join("Conflicts-Warning.png"))?; u.invoke_end_conflict(12345); u.set_leveling(true); u.invoke_set_enhancement(false); u.invoke_config_changed(); u.set_page(0); },
-        21 => { let saved = Settings::load(&directory); anyhow::ensure!(saved.profile == 0 && saved.leveling, "Leveling depends on enhancement"); u.invoke_set_enhancement(true); anyhow::ensure!(u.get_profile() == 6, "Enhancement did not remember selected profile"); u.set_target(100); u.invoke_config_changed(); u.set_page(0); window_repaint::resize_logically(u.window(), 1120., 760.); },
+        21 => { let saved = Settings::load(&directory)?; anyhow::ensure!(saved.profile == 0 && saved.leveling, "Leveling depends on enhancement"); u.invoke_set_enhancement(true); anyhow::ensure!(u.get_profile() == 6, "Enhancement did not remember selected profile"); u.set_target(100); u.invoke_config_changed(); u.set_page(0); window_repaint::resize_logically(u.window(), 1120., 760.); },
         22 => { let playback=u.get_playback_device_width(); let processing=u.get_processing_mode_width(); anyhow::ensure!(u.get_minimum_size_valid() && u.get_sound_layout_fits() && (playback*1.25-processing).abs()<0.2, "DPI minimum size/controls clipped or header proportions changed: physical={:?}, scale={}, fits={}, playback={}, processing={}", u.window().size(), u.window().scale_factor(), u.get_sound_layout_fits(), playback, processing); snapshot_png(&u, &directory.join("Sound-Minimum-FA.png"))?; u.invoke_choose_profile(7); let eq_model=u.get_eq_bands(); u.invoke_eq_band_changed(2, 4.5); anyhow::ensure!(eq_model==u.get_eq_bands(),"EQ drag replaced its fader model"); u.invoke_eq_band_changed(6, -3.); u.invoke_eq_band_changed(2, 5.); u.invoke_eq_band_changed(2, 4.5); anyhow::ensure!(eq_model==u.get_eq_bands(),"Continuous EQ changes recreate faders"); u.set_leveling(false); u.invoke_config_changed(); },
-        23 => { anyhow::ensure!(u.get_minimum_size_valid() && u.get_sound_layout_fits(), "DPI minimum size/controls clipped: physical={:?}, scale={}, fits={}", u.window().size(), u.window().scale_factor(), u.get_sound_layout_fits()); let saved=Settings::load(&directory); anyhow::ensure!(saved.profile == 7 && !saved.leveling && saved.eq_bands[2] == 4.5 && saved.eq_bands[6] == -3., "Custom EQ did not persist independently"); snapshot_png(&u, &directory.join("Equalizer-Minimum-FA.png"))?; window_repaint::resize_logically(u.window(), 1280., 860.); },
+        23 => { anyhow::ensure!(u.get_minimum_size_valid() && u.get_sound_layout_fits(), "DPI minimum size/controls clipped: physical={:?}, scale={}, fits={}", u.window().size(), u.window().scale_factor(), u.get_sound_layout_fits()); let saved=Settings::load(&directory)?; anyhow::ensure!(saved.profile == 7 && !saved.leveling && saved.eq_bands[2] == 4.5 && saved.eq_bands[6] == -3., "Custom EQ did not persist independently"); snapshot_png(&u, &directory.join("Equalizer-Minimum-FA.png"))?; window_repaint::resize_logically(u.window(), 1280., 860.); },
         24 => { snapshot_png(&u, &directory.join("Equalizer-FA.png"))?; u.set_english(true); u.invoke_config_changed(); },
         25 => { snapshot_png(&u, &directory.join("Equalizer-EN.png"))?; u.invoke_reset_equalizer(); },
-        26 => { anyhow::ensure!(Settings::load(&directory).eq_bands == [0.;10], "EQ reset did not persist"); u.invoke_set_enhancement(false); },
+        26 => { anyhow::ensure!(Settings::load(&directory)?.eq_bands == [0.;10], "EQ reset did not persist"); u.invoke_set_enhancement(false); },
         27 => { anyhow::ensure!(u.get_profile()==0, "Custom enhancement bypass failed"); u.invoke_set_enhancement(true); anyhow::ensure!(u.get_profile()==7, "Custom profile was not remembered"); u.set_mode(0); u.set_target(140); u.invoke_config_changed(); },
-        28 => { let playback=u.get_playback_device_width(); let processing=u.get_processing_mode_width(); anyhow::ensure!(u.get_target()==100 && Settings::load(&directory).target ==100, "Mode switch did not clamp target"); anyhow::ensure!((playback*1.25-processing).abs()<0.2, "Windows-mode header proportions changed: playback={}, processing={}", playback, processing); snapshot_png(&u,&directory.join("Windows-Boost-Notice.png"))?; },
+        28 => { let playback=u.get_playback_device_width(); let processing=u.get_processing_mode_width(); anyhow::ensure!(u.get_target()==100 && Settings::load(&directory)?.target ==100, "Mode switch did not clamp target"); anyhow::ensure!((playback*1.25-processing).abs()<0.2, "Windows-mode header proportions changed: playback={}, processing={}", playback, processing); snapshot_png(&u,&directory.join("Windows-Boost-Notice.png"))?; },
         29 => { u.set_volume_notice("".into()); u.set_mode(1); u.set_target(200); u.invoke_config_changed(); u.invoke_preview_profile_menu(); },
         30 => { snapshot_png(&u,&directory.join("Profile-Menu-EN.png"))?; u.invoke_close_profile_menu(); u.set_english(false); u.invoke_config_changed(); },
-        31 => { anyhow::ensure!(u.get_target()==200 && Settings::load(&directory).target==200,"Full target200 not retained"); snapshot_png(&u,&directory.join("Sound-200-FA.png"))?; },
+        31 => { anyhow::ensure!(u.get_target()==200 && Settings::load(&directory)?.target==200,"Full target200 not retained"); snapshot_png(&u,&directory.join("Sound-200-FA.png"))?; },
         32 => { let _ = u.hide(); },
         33 => { anyhow::ensure!(!u.window().is_visible(), "UI smoke window remained visible after hide"); notify_action(&u, &osd, osd::NoticeIcon::Warning, "اعلان آزمایشی", "Synthetic test notice", "اعلان پس‌زمینه", "Synthetic background notice"); },
         34 => { anyhow::ensure!(osd.borrow().as_ref().is_some_and(|window| window.is_visible() && window.query_visibility(Duration::from_millis(800)) == Some(true)), "Lazy OSD HWND was not visible or its worker did not answer within 800 ms"); },
@@ -2353,6 +2965,10 @@ fn run() -> Result<()> {
     }
     slint::run_event_loop_until_quit()?;
     state.borrow_mut().engine.shutdown()?;
+    #[cfg(feature = "activation-probe")]
+    if let Some((_timer, result)) = probe_timer {
+        result.borrow_mut().take().context("Probe stopped early")??;
+    }
     Ok(())
 }
 fn snapshot_png(ui: &AppWindow, path: &Path) -> Result<()> {
@@ -2578,7 +3194,7 @@ fn engine_smoke(data: &Path) -> Result<()> {
             "Full manual routing changed a Windows default"
         );
     }
-    let automatic_evidence = if initial_defaults.iter().all(|id| audio_routing::playback(&devices, id).is_some_and(|d| d.verified_physical)) {
+    let automatic_evidence = if source.vb_cable && initial_defaults[..2].iter().all(|id| audio_routing::playback(&devices, id).is_some_and(|d| d.verified_physical)) {
         for (role, before) in initial_defaults.iter().enumerate() {
             anyhow::ensure!(*before == core_audio::default_id(role as i32)?, "Host defaults changed before automatic routing check");
         }
@@ -2591,13 +3207,15 @@ fn engine_smoke(data: &Path) -> Result<()> {
         anyhow::ensure!(events.iter().any(|event| matches!(event, AudioEvent::Started))
             && !events.iter().any(|event| matches!(event, AudioEvent::Error(_) | AudioEvent::DeviceInvalidated(_))),
             "Automatic Full routing failed: {events:?}");
-        for role in 0..3 { anyhow::ensure!(core_audio::default_id(role)? == source.id, "Automatic Full did not bind role {role}"); }
+        for role in 0..2 { anyhow::ensure!(core_audio::default_id(role)? == source.id, "Automatic Full did not bind role {role}"); }
+        anyhow::ensure!(core_audio::default_id(2)? == initial_defaults[2], "Automatic Full changed Communications");
         anyhow::ensure!((physical_ep.scalar()? - physical_original).abs() < 0.001, "Automatic target zero changed output volume");
         let quiet = e.snapshot.lock().unwrap().silent;
         if quiet {
             e.pause();
             std::thread::sleep(Duration::from_millis(100));
-            for role in 0..3 { anyhow::ensure!(core_audio::default_id(role)? == source.id, "Full pause changed route {role}"); }
+            for role in 0..2 { anyhow::ensure!(core_audio::default_id(role)? == source.id, "Full pause changed route {role}"); }
+            anyhow::ensure!(core_audio::default_id(2)? == initial_defaults[2], "Full pause changed Communications");
             e.pause();
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -2625,6 +3243,7 @@ fn engine_smoke(data: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tray_scroll_tests {
+    mod scan_tests;
     use super::*;
     use slint::platform::{software_renderer::{MinimalSoftwareWindow, RepaintBufferType}, Platform, PlatformError, WindowAdapter};
     use std::sync::atomic::Ordering;
@@ -2636,11 +3255,14 @@ mod tray_scroll_tests {
 
     fn inert_state(data: PathBuf, settings: Settings) -> Rc<RefCell<State>> {
         Rc::new(RefCell::new(State {
-            background: background::Background::new(), devices_pending: false, conflicts_pending: false,
+            background: background::Background::new(), scans: ScanCycle::default(), conflicts_pending: false,
+            recovery_routes: Vec::new(),
             exiting: false, components: components::Manager::new(&data), app_updates: app_update::Manager::new(),
+            app_update_notice: app_update::Notice::default(), pending_app_update: None,
             update_handoff_result: None, update_health: None, settings, data, engine: AudioEngine::new(),
-            outputs: vec![], sources: vec![], device_inventory: vec![], history: VecDeque::new(), save_at: None, error: None,
-            initialization_error: None,
+            outputs: vec![], sources: vec![], device_inventory: vec![], stable_ids: HashMap::new(), history: VecDeque::new(), save_at: None, error: None,
+            complete_cable_scan: None, run_errors: run_validation::Issues::default(), pending_run: None, starting_run: None, failed_run_for_refresh: None,
+            recovery_error: None,
             audio_error_presentation: None,
             audio_apps: vec![], conflict_scan_at: Instant::now(), unmute_target: Some(88),
             hotkey_errors: vec![], hotkey_pending_audio: None,
@@ -2648,7 +3270,31 @@ mod tray_scroll_tests {
     }
 
     fn reconnect_device(id: &str, name: &str, virtual_input: bool) -> core_audio::DeviceInfo {
-        core_audio::DeviceInfo { id: id.into(), name: name.into(), virtual_input, vb_cable: virtual_input, verified_physical: !virtual_input, system_default: false }
+        core_audio::DeviceInfo { id: id.into(), name: name.into(), virtual_input, vb_cable: virtual_input, verified_physical: !virtual_input, system_default: !virtual_input }
+    }
+
+    fn validated_config(ui: &AppWindow, state: &State) -> Result<Settings> {
+        let config = prospective_run_config(ui, state, RunOrigin::Foreground);
+        let issues = run_validation::evaluate(&config, &state.device_inventory, background::CablePresence::Unknown);
+        anyhow::ensure!(issues == run_validation::Issues::default(), "Invalid selection: {issues:?}");
+        Ok(config)
+    }
+
+    fn selection_can_start_or_stop(ui: &AppWindow, state: &State) -> bool {
+        if ui.get_running() {
+            !ui.get_busy() && !state.exiting && state.update_health.is_none()
+        } else {
+            run_available(ui, state) && ui.get_output_index() >= 0 && validated_config(ui, state).is_ok()
+        }
+    }
+    fn device_scan(devices: Vec<core_audio::DeviceInfo>) -> background::DeviceScan {
+        let cable = if devices.iter().any(|device| device.vb_cable) {
+            background::CablePresence::Active
+        } else {
+            background::CablePresence::Absent
+        };
+        let current = devices.iter().find(|d|d.system_default).map(|d|d.id.clone());
+        background::DeviceScan { devices, playback_defaults: [None,current,None], cable, stable_ids: HashMap::new(), incomplete: false, default_unreadable: false }
     }
 
     fn reconnect_ui() -> AppWindow {
@@ -2719,14 +3365,14 @@ mod tray_scroll_tests {
         ui.set_english(false);
         let state = inert_state(std::env::temp_dir().join("maxi-invalidated-recovery"), Settings::default());
         let osd = Rc::new(RefCell::new(None));
-        state.borrow_mut().initialization_error = Some("Earlier recovery error".into());
+        state.borrow_mut().recovery_error = Some("Earlier recovery error".into());
         present_audio_failure(&ui, &mut state.borrow_mut(), &osd, "New invalidation diagnostic".into(),
             Some(AudioErrorPresentation::DeviceInvalidated { english: false }));
         apply_initialization_result(&ui, &mut state.borrow_mut(), Ok(()));
         assert_eq!(state.borrow().error.as_deref(), Some("New invalidation diagnostic"));
         assert_eq!(ui.get_audio_error(), device_invalidated_notice(false));
         assert!(state.borrow().audio_error_presentation.is_some());
-        // RestoreWarning uses the same unclassified failure path as Error.
+        // A raw diagnostic remains independent of recovery ownership.
         present_audio_failure(&ui, &mut state.borrow_mut(), &osd, "Audio restoration is incomplete. Reconnect the previous device.".into(), None);
         ui.set_english(true);
         read_config(&ui, &mut state.borrow_mut());
@@ -2736,7 +3382,7 @@ mod tray_scroll_tests {
         present_audio_failure(&ui, &mut state.borrow_mut(), &osd, "Another raw invalidation".into(),
             Some(AudioErrorPresentation::DeviceInvalidated { english: true }));
         apply_initialization_result(&ui, &mut state.borrow_mut(), Err(anyhow::anyhow!("Recovery blocked")));
-        assert_eq!(ui.get_audio_error(), "Recovery blocked");
+        assert!(ui.get_audio_error().starts_with("Audio recovery could not be verified."));
         assert!(state.borrow().audio_error_presentation.is_none());
         apply_initialization_result(&ui, &mut state.borrow_mut(), Ok(()));
         assert!(ui.get_audio_error().is_empty());
@@ -2769,7 +3415,7 @@ mod tray_scroll_tests {
             read_config(&ui, &mut state.borrow_mut());
             assert_eq!(state.borrow().settings.output_id, "bluetooth-original");
             state.borrow().settings.save(&data).unwrap();
-            assert_eq!(Settings::load(&data).output_id, "bluetooth-original");
+            assert_eq!(Settings::load(&data).unwrap().output_id, "bluetooth-original");
         }
         apply_devices(&ui, &mut state.borrow_mut(), vec![headphones, cable, speakers]);
         assert_eq!(ui.get_outputs().row_data(ui.get_output_index() as usize).unwrap().as_str(), "Headphones");
@@ -2798,10 +3444,10 @@ mod tray_scroll_tests {
                 read_config(&ui, &mut state.borrow_mut());
                 assert_eq!(state.borrow().settings.source_id, "cable-original");
                 state.borrow().settings.save(&data).unwrap();
-                assert_eq!(Settings::load(&data).source_id, "cable-original");
+                assert_eq!(Settings::load(&data).unwrap().source_id, "cable-original");
             }
         }
-        let reloaded = inert_state(data.clone(), Settings::load(&data));
+        let reloaded = inert_state(data.clone(), Settings::load(&data).unwrap());
         apply_devices(&ui, &mut reloaded.borrow_mut(), vec![]);
         assert!(ui.get_source_unavailable(), "A saved unavailable ID must survive a new UI with no cached friendly name");
         assert_eq!(reloaded.borrow().settings.source_id, "cable-original");
@@ -2839,21 +3485,21 @@ mod tray_scroll_tests {
         let state = inert_state(std::env::temp_dir().join("maxi-104-reconnect-readiness-inert"), settings);
         ui.set_mode(1);
         apply_devices(&ui, &mut state.borrow_mut(), vec![reconnect_device("cable-original", "CABLE Input", true), reconnect_device("speakers", "Speakers", false)]);
-        assert!(!audio_toggle_allowed(&ui, &state.borrow()), "Stale UI/tray/hotkey Start must reject a missing explicit output");
+        assert!(!selection_can_start_or_stop(&ui, &state.borrow()), "Stale UI/tray/hotkey Start must reject a missing explicit output");
         ui.set_running(true);
         ui.set_devices_ready(false);
         for paused in [false, true] {
             ui.set_paused(paused);
-            assert!(audio_toggle_allowed(&ui, &state.borrow()), "Missing inventory must never prevent Stop, including while paused");
+            assert!(selection_can_start_or_stop(&ui, &state.borrow()), "Missing inventory must never prevent Stop, including while paused");
         }
         ui.set_recovery_ready(false);
         state.borrow_mut().components.busy = true;
-        assert!(audio_toggle_allowed(&ui, &state.borrow()), "Stop must bypass recovery and component gates too");
+        assert!(selection_can_start_or_stop(&ui, &state.borrow()), "Stop must bypass recovery and component gates too");
         ui.set_busy(true);
-        assert!(!audio_toggle_allowed(&ui, &state.borrow()), "An already pending Stop must remain deduplicated");
+        assert!(!selection_can_start_or_stop(&ui, &state.borrow()), "An already pending Stop must remain deduplicated");
         ui.set_busy(false);
         state.borrow_mut().exiting = true;
-        assert!(!audio_toggle_allowed(&ui, &state.borrow()));
+        assert!(!selection_can_start_or_stop(&ui, &state.borrow()));
     }
 
     #[test]
@@ -2867,7 +3513,7 @@ mod tray_scroll_tests {
         apply_devices(&ui, &mut state.borrow_mut(), vec![reconnect_device("headphones", "Headphones", false), reconnect_device("cable-original", "CABLE Input", true)]);
         apply_devices(&ui, &mut state.borrow_mut(), vec![reconnect_device("speakers", "Speakers", false), reconnect_device("cable-other", "CABLE Input", true)]);
         assert!(ui.get_output_unavailable() && ui.get_source_unavailable());
-        assert!(!audio_toggle_allowed(&ui, &state.borrow()));
+        assert!(!selection_can_start_or_stop(&ui, &state.borrow()));
         let missing_output = ui.get_output_index();
         let missing_source = ui.get_source_index();
         for english in [true, false, true, false] {
@@ -2881,69 +3527,66 @@ mod tray_scroll_tests {
         ui.set_mode(0);
         read_config(&ui, &mut state.borrow_mut());
         assert!(!ui.get_output_unavailable() && ui.get_source_unavailable());
-        assert!(audio_toggle_allowed(&ui, &state.borrow()), "Windows mode does not require a virtual source");
+        assert!(selection_can_start_or_stop(&ui, &state.borrow()), "Windows mode does not require a virtual source");
         ui.set_mode(1);
         read_config(&ui, &mut state.borrow_mut());
-        assert!(!audio_toggle_allowed(&ui, &state.borrow()), "Full mode does require its selected virtual source");
+        assert!(!selection_can_start_or_stop(&ui, &state.borrow()), "Full mode does require its selected virtual source");
         ui.set_source_index(0); // Explicitly choose the available alternative cable.
+        save_source_selection(&ui, &mut state.borrow_mut());
         read_config(&ui, &mut state.borrow_mut());
         assert!(!ui.get_output_unavailable() && !ui.get_source_unavailable());
-        assert!(audio_toggle_allowed(&ui, &state.borrow()));
+        assert!(selection_can_start_or_stop(&ui, &state.borrow()));
         assert!(state.borrow().settings.output_id.is_empty());
         assert_eq!(state.borrow().settings.source_id, "cable-other");
         ui.set_output_index(missing_output);
         ui.set_source_index(missing_source);
+        save_source_selection(&ui, &mut state.borrow_mut());
         read_config(&ui, &mut state.borrow_mut());
         assert!(ui.get_output_unavailable() && ui.get_source_unavailable());
         assert_eq!(state.borrow().settings.output_id, "headphones");
         assert_eq!(state.borrow().settings.source_id, "cable-original");
         apply_devices(&ui, &mut state.borrow_mut(), vec![reconnect_device("cable-original", "CABLE renamed", true), reconnect_device("headphones", "Headphones renamed", false)]);
         assert!(!ui.get_output_unavailable() && !ui.get_source_unavailable());
-        assert!(audio_toggle_allowed(&ui, &state.borrow()));
+        assert!(selection_can_start_or_stop(&ui, &state.borrow()));
         ui.set_output_index(-1);
         read_config(&ui, &mut state.borrow_mut());
         assert!(ui.get_output_unavailable());
-        assert!(!audio_toggle_allowed(&ui, &state.borrow()));
+        assert!(!selection_can_start_or_stop(&ui, &state.borrow()));
         assert_eq!(state.borrow().settings.output_id, "headphones", "An invalid index must not replace the saved preference");
     }
 
     #[test]
-    fn device_reconnect_full_default_resolves_only_runtime_config_without_guessing() {
+    fn device_reconnect_full_default_is_resolved_only_by_worker() {
         let ui = reconnect_ui();
         ui.set_mode(1);
         ui.set_english(true);
         let state = inert_state(std::env::temp_dir().join("maxi-104-reconnect-resolver-inert"), Settings::default());
         apply_devices(&ui, &mut state.borrow_mut(), vec![reconnect_device("cable", "CABLE Input", true), reconnect_device("speakers", "Speakers", false)]);
         read_config(&ui, &mut state.borrow_mut());
-        let config = prepare_audio_config(&ui, &state.borrow(), || Ok("speakers".into())).unwrap();
-        assert_eq!(config.output_id, "speakers");
+        save_source_selection(&ui, &mut state.borrow_mut());
+        let config = validated_config(&ui, &state.borrow()).unwrap();
+        assert!(config.output_id.is_empty());
         assert!(state.borrow().settings.output_id.is_empty());
         assert_eq!(ui.get_output_index(), 0);
-        for default in ["cable", "missing-headphones", ""] {
-            assert!(prepare_audio_config(&ui, &state.borrow(), || Ok(default.into())).is_err(), "Full must not guess speakers when default={default:?}");
-            assert!(state.borrow().settings.output_id.is_empty());
-            assert_eq!(ui.get_output_index(), 0);
-        }
-        assert!(prepare_audio_config(&ui, &state.borrow(), || Err(anyhow::anyhow!("default query failed"))).is_err());
         ui.set_running(true); // A successful run binds config, while later controls retain default intent.
         ui.set_target(37);
         ui.set_english(false);
         read_config(&ui, &mut state.borrow_mut());
         assert!(state.borrow().settings.output_id.is_empty());
-        assert_eq!(config.output_id, "speakers");
+        assert!(config.output_id.is_empty());
         assert_eq!(ui.get_output_index(), 0);
         ui.set_running(false);
         ui.set_mode(0);
         read_config(&ui, &mut state.borrow_mut());
-        let windows = prepare_audio_config(&ui, &state.borrow(), || panic!("Windows default must retain its existing engine semantics")).unwrap();
+        let windows = validated_config(&ui, &state.borrow()).unwrap();
         assert!(windows.output_id.is_empty());
         ui.set_mode(1);
         ui.set_output_index(1);
         read_config(&ui, &mut state.borrow_mut());
-        let explicit = prepare_audio_config(&ui, &state.borrow(), || panic!("Explicit output must not query or follow Windows default")).unwrap();
+        let explicit = validated_config(&ui, &state.borrow()).unwrap();
         assert_eq!(explicit.output_id, "speakers");
         apply_devices(&ui, &mut state.borrow_mut(), vec![reconnect_device("cable", "CABLE Input", true)]);
-        assert!(prepare_audio_config(&ui, &state.borrow(), || panic!("A missing selected row is not an active endpoint")).is_err());
+        assert!(validated_config(&ui, &state.borrow()).is_err());
     }
 
     #[test]
@@ -2956,7 +3599,8 @@ mod tray_scroll_tests {
         let all = vec![reconnect_device("cable", "Renamed cable", true), reconnect_device("speakers", "Speakers", false), reconnect_device("headphones", "Headphones", false)];
         apply_devices(&ui, &mut state.borrow_mut(), all.clone());
         read_config(&ui, &mut state.borrow_mut());
-        let config = prepare_audio_config(&ui, &state.borrow(), || Ok("cable".into())).unwrap();
+        save_source_selection(&ui, &mut state.borrow_mut());
+        let config = validated_config(&ui, &state.borrow()).unwrap();
         assert!(config.output_id.is_empty(), "The worker must freshly verify the remembered fallback");
         assert_eq!(audio_routing::resolve_output(&config, &all, Some("cable")).unwrap(), "speakers");
         assert!(state.borrow().settings.output_id.is_empty());
@@ -2966,7 +3610,7 @@ mod tray_scroll_tests {
         assert!(audio_routing::resolve_output(&config, &changed, Some("cable")).is_err());
         ui.set_output_index(2);
         read_config(&ui, &mut state.borrow_mut());
-        let explicit = prepare_audio_config(&ui, &state.borrow(), || panic!("Explicit selection wins over the remembered hint")).unwrap();
+        let explicit = validated_config(&ui, &state.borrow()).unwrap();
         assert_eq!(explicit.output_id, "headphones");
         assert_eq!(state.borrow().settings.last_physical_output_id, "speakers");
     }
@@ -2983,15 +3627,38 @@ mod tray_scroll_tests {
         assert!(state.borrow().settings.source_id.is_empty());
         assert!(ui.get_source_unavailable());
         assert_eq!(ui.get_sources().row_data(0).unwrap().as_str(), "Select a virtual input");
-        assert!(!audio_toggle_allowed(&ui, &state.borrow()));
+        assert!(!selection_can_start_or_stop(&ui, &state.borrow()));
         second.system_default = true;
         apply_devices(&ui, &mut state.borrow_mut(), vec![first, second]);
-        assert_eq!(state.borrow().settings.source_id, "cable-two");
+        assert!(state.borrow().settings.source_id.is_empty(), "Suggestion alone must not save a source");
         assert!(!ui.get_source_unavailable());
+        read_config(&ui, &mut state.borrow_mut());
+        assert!(state.borrow().settings.source_id.is_empty(), "Unrelated settings must not select the suggested input");
+        save_source_selection(&ui, &mut state.borrow_mut());
         // Once selected, a disconnected exact source remains selected.
         apply_devices(&ui, &mut state.borrow_mut(), vec![reconnect_device("cable-other", "Other cable", true)]);
         assert_eq!(state.borrow().settings.source_id, "cable-two");
         assert!(ui.get_source_unavailable());
+    }
+
+    #[test]
+    fn saved_endpoint_rebind_keeps_the_intent_without_unique_stable_evidence() {
+        let mut id = String::from("previous");
+        let mut stable_id = Some(String::from("stable"));
+        let speakers = reconnect_device("new-speakers", "Speakers", false);
+        let twins = [speakers.clone(), reconnect_device("another", "Speakers", false)];
+        let mut evidence = HashMap::from([(speakers.id.clone(), "stable".to_string()), ("another".to_string(), "stable".to_string())]);
+
+        assert!(!refresh_endpoint_preference(&mut id, &mut stable_id, &HashMap::new(), twins.iter()));
+        assert!(!refresh_endpoint_preference(&mut id, &mut stable_id, &evidence, twins.iter()));
+        assert_eq!(id, "previous");
+
+        evidence.remove("another");
+        assert!(refresh_endpoint_preference(&mut id, &mut stable_id, &evidence, twins.iter()));
+        assert_eq!(id, speakers.id);
+        assert_eq!(stable_id.as_deref(), Some("stable"));
+        assert!(!refresh_endpoint_preference(&mut id, &mut stable_id, &HashMap::new(), twins.iter()));
+        assert_eq!(stable_id.as_deref(), Some("stable"), "An active endpoint can survive a transient Stable ID query failure");
     }
 
     #[test]
@@ -3008,34 +3675,34 @@ mod tray_scroll_tests {
             ui.set_busy(blocked == 2);
             state.borrow_mut().components.busy = blocked == 3;
             state.borrow_mut().exiting = blocked == 4;
-            state.borrow_mut().devices_pending = blocked == 5;
+            state.borrow_mut().scans.active = (blocked == 5).then_some(1);
             assert!(!refresh(&ui, &mut state.borrow_mut()).unwrap());
             request_device_refresh(&ui, &mut state.borrow_mut());
             assert!(requests.try_recv().is_err(), "Refresh guard {blocked} submitted a scan");
             assert_eq!(ui.get_device_refresh_state(), 0);
         }
-        state.borrow_mut().devices_pending = false;
+        state.borrow_mut().scans.active = None;
         state.borrow_mut().exiting = false;
         state.borrow_mut().components.busy = false;
         ui.set_running(false); ui.set_paused(false); ui.set_busy(false);
         request_device_refresh(&ui, &mut state.borrow_mut());
-        assert!(matches!(requests.try_recv().unwrap(), background::Job::Devices));
-        assert!(state.borrow().devices_pending && !ui.get_devices_ready());
+        assert!(matches!(requests.try_recv().unwrap(), background::Job::Scan(_, background::Scan::Inventory)));
+        assert!(state.borrow().scans.pending() && !ui.get_devices_ready());
         assert_eq!(ui.get_device_refresh_state(), 1);
         request_device_refresh(&ui, &mut state.borrow_mut());
         assert!(requests.try_recv().is_err());
-        apply_device_result(&ui, &mut state.borrow_mut(), Ok(vec![reconnect_device("speakers", "Speakers", false)]));
+        apply_device_result(&ui, &mut state.borrow_mut(), Ok(device_scan(vec![reconnect_device("speakers", "Speakers", false)])));
         assert_eq!(ui.get_device_refresh_state(), 2);
-        assert!(ui.get_devices_ready() && !state.borrow().devices_pending);
+        assert!(ui.get_devices_ready() && !state.borrow().scans.pending());
         assert!(refresh(&ui, &mut state.borrow_mut()).unwrap()); // Internal component refresh stays quiet.
-        assert!(matches!(requests.try_recv().unwrap(), background::Job::Devices));
+        assert!(matches!(requests.try_recv().unwrap(), background::Job::Scan(_, background::Scan::Inventory)));
         assert_eq!(ui.get_device_refresh_state(), 0);
-        apply_device_result(&ui, &mut state.borrow_mut(), Ok(vec![]));
+        apply_device_result(&ui, &mut state.borrow_mut(), Ok(device_scan(vec![])));
         assert_eq!(ui.get_device_refresh_state(), 0);
         drop(requests); // A failed submission also stays retryable and blocks stale Start.
         request_device_refresh(&ui, &mut state.borrow_mut());
         assert_eq!(ui.get_device_refresh_state(), 3);
-        assert!(!ui.get_devices_ready() && !state.borrow().devices_pending);
+        assert!(!ui.get_devices_ready() && !state.borrow().scans.pending());
     }
 
     #[test]
@@ -3049,11 +3716,11 @@ mod tray_scroll_tests {
         state.borrow_mut().error = Some("Earlier restoration is incomplete".into());
         ui.set_audio_error("Earlier restoration is incomplete".into());
         ui.set_status("Earlier restoration is incomplete".into());
-        state.borrow_mut().devices_pending = true;
+        state.borrow_mut().scans.active = Some(1);
         ui.set_device_refresh_state(1);
         apply_device_result(&ui, &mut state.borrow_mut(), Err(anyhow::anyhow!("Inventory unavailable")));
         assert_eq!(ui.get_device_refresh_state(), 3);
-        assert!(!state.borrow().devices_pending && !ui.get_devices_ready());
+        assert!(!state.borrow().scans.pending() && !ui.get_devices_ready());
         assert!(!ui.get_output_unavailable() && !ui.get_source_unavailable(), "A failed scan must not falsely mark the old inventory disconnected");
         assert_eq!(ui.get_outputs().row_data(ui.get_output_index() as usize).unwrap().as_str(), "Headphones");
         assert_eq!(state.borrow().settings.output_id, "headphones");
@@ -3063,14 +3730,105 @@ mod tray_scroll_tests {
         let (_results, events) = std::sync::mpsc::channel();
         state.borrow_mut().background = background::Background { jobs, events };
         request_device_refresh(&ui, &mut state.borrow_mut());
-        assert!(matches!(requests.try_recv().unwrap(), background::Job::Devices));
+        assert!(matches!(requests.try_recv().unwrap(), background::Job::Scan(_, background::Scan::Inventory)));
         assert_eq!(ui.get_device_refresh_state(), 1);
-        apply_device_result(&ui, &mut state.borrow_mut(), Ok(vec![reconnect_device("headphones", "Headphones", false), reconnect_device("cable", "CABLE Input", true)]));
+        apply_device_result(&ui, &mut state.borrow_mut(), Ok(device_scan(vec![reconnect_device("headphones", "Headphones", false), reconnect_device("cable", "CABLE Input", true)])));
         assert_eq!(ui.get_device_refresh_state(), 2);
         assert!(ui.get_devices_ready());
         assert_eq!(state.borrow().error.as_deref(), Some("Earlier restoration is incomplete"));
         assert_eq!(ui.get_audio_error().as_str(), "Earlier restoration is incomplete");
         assert_eq!(ui.get_status().as_str(), "Earlier restoration is incomplete");
+    }
+
+    #[test]
+    fn device_reconnect_replacement_is_independent_of_preferences() {
+        let ui = reconnect_ui();
+        let state = inert_state(std::env::temp_dir().join("rec-id-choice"), Settings {output_id:"A".into(),..Default::default()});
+        let (jobs, requests) = std::sync::mpsc::channel();
+        let (_results, events) = std::sync::mpsc::channel();
+        state.borrow_mut().background = background::Background { jobs, events };
+        apply_device_result(&ui, &mut state.borrow_mut(), Ok(device_scan(vec![reconnect_device("B","Speaker",false),reconnect_device("twin","Speaker",false)])));
+        let targets=ui.get_recovery_targets();
+        assert_eq!(targets.row_count(),3);
+        assert_ne!(targets.row_data(1),targets.row_data(2));
+        state.borrow_mut().stable_ids.insert("B".into(), "verified".into());
+        let routes = vec![core_audio::RouteRestore{role:1,original_id:"A".into(),expected_id:"C".into()}];
+        apply_initialization_result(&ui, &mut state.borrow_mut(), Err(background::PendingRecovery{routes:routes.clone(),roles:vec![1],volume:false}.into()));
+        ui.set_output_index(1);
+        request_replacement(&ui,&mut state.borrow_mut());
+        assert!(requests.try_recv().is_err());
+        ui.set_recovery_index(1);
+        request_replacement(&ui,&mut state.borrow_mut());
+        assert!(matches!(requests.try_recv(),Ok(background::Job::Scan(_, background::Scan::Initialize(_,Some(choice))))
+            if choice.id=="B" && choice.stable.as_deref()==Some("verified") && choice.routes==routes));
+        assert_eq!(state.borrow().settings.output_id,"A");
+        assert!(ui.get_scanning());
+        apply_device_result(&ui,&mut state.borrow_mut(),Err(anyhow::anyhow!("scan failed")));
+        assert!(!ui.get_scanning() && state.borrow().scans.recovery.is_some());
+        assert_eq!(ui.get_recovery_index(),0);
+    }
+
+    #[test]
+    fn aud_rec_08_successful_retry_keeps_worker_failure_and_clears_owned_status() {
+        let ui = reconnect_ui();
+        let state = inert_state(std::env::temp_dir().join("stop-warning"), Settings::default());
+        let mut s = state.borrow_mut();
+        let osd = Rc::new(RefCell::new(None));
+        present_audio_failure(&ui, &mut s, &osd, "Audio worker panicked".into(), None);
+        mark_stop_recovery_pending(&ui, &mut s);
+        assert!(!ui.get_recovery_ready());
+        apply_initialization_result(&ui, &mut s, Ok(()));
+        assert_eq!(s.error.as_deref(), Some("Audio worker panicked"));
+        assert_eq!(ui.get_audio_error(), "Audio worker panicked");
+        assert_eq!(ui.get_status(), "Audio worker panicked");
+        clear_audio_error(&ui, &mut s);
+        mark_stop_recovery_pending(&ui, &mut s);
+        assert!(!ui.get_status().is_empty());
+        apply_initialization_result(&ui, &mut s, Ok(()));
+        assert!(ui.get_status().is_empty());
+        mark_stop_recovery_pending(&ui, &mut s);
+        ui.set_status("Newer status".into());
+        apply_initialization_result(&ui, &mut s, Ok(()));
+        assert_eq!(ui.get_status(), "Newer status");
+    }
+
+    #[test]
+    fn aud_rec_08_stop_retry_waits_for_scan_and_never_restarts_audio() {
+        let ui = reconnect_ui();
+        let state = inert_state(std::env::temp_dir().join("stop-retry"), Settings::default());
+        let mut s = state.borrow_mut();
+        let (jobs, requests) = std::sync::mpsc::channel();
+        let (_results, events) = std::sync::mpsc::channel();
+        s.background = background::Background { jobs, events };
+        let now = Instant::now();
+        ui.set_devices_ready(true);
+        ui.set_running(true);
+        submit_scan(&ui, &mut s, background::Scan::Inventory).unwrap();
+        let background::Job::Scan(old, _) = requests.try_recv().unwrap() else { panic!() };
+        assert!(stop_audio(&ui, &mut s));
+        present_recovery_failure(&ui, &mut s, "pending");
+        flush_scan(&ui, &mut s, now);
+        assert!(requests.try_recv().is_err());
+        ui.set_running(false);
+        ui.set_busy(false);
+        s.scans.recover_after_stop(now);
+        s.scans.request(now);
+        flush_scan(&ui, &mut s, now);
+        assert!(requests.try_recv().is_err());
+        let osd = Rc::new(RefCell::new(None));
+        assert!(!finish_scan(&ui, &mut s, &osd, old, Ok(device_scan(vec![]))));
+        flush_scan(&ui, &mut s, now);
+        let background::Job::Scan(id, background::Scan::Initialize(_, None)) =
+            requests.try_recv().unwrap() else { panic!("Expected recovery") };
+        assert!(!request_audio_run(&ui, &mut s, RunOrigin::Foreground));
+        finish_scan(&ui, &mut s, &osd, id, Ok(device_scan(vec![])));
+        finish_initialization(&ui, &mut s, id, Err(anyhow::anyhow!("still pending")), now);
+        flush_scan(&ui, &mut s, now);
+        assert!(!ui.get_running() && !ui.get_recovery_ready());
+        assert!(requests.try_recv().is_err());
+        s.scans.request(now);
+        flush_scan(&ui, &mut s, now);
+        assert!(matches!(requests.try_recv(), Ok(background::Job::Scan(_, background::Scan::Inventory))));
     }
 
     #[test]
@@ -3082,22 +3840,34 @@ mod tray_scroll_tests {
         let (_results, events) = std::sync::mpsc::channel();
         state.borrow_mut().background = background::Background { jobs, events };
         request_device_refresh(&ui, &mut state.borrow_mut());
-        assert!(matches!(requests.try_recv().unwrap(), background::Job::Initialize(_)));
+        assert!(matches!(requests.try_recv().unwrap(), background::Job::Scan(_, background::Scan::Initialize(_,None))));
         assert_eq!(ui.get_device_refresh_state(), 1);
-        apply_initialization_result(&ui, &mut state.borrow_mut(), Err(anyhow::anyhow!("Reconnect previous output for recovery")));
-        assert_eq!(ui.get_device_refresh_state(), 3);
-        assert!(!state.borrow().devices_pending && !ui.get_recovery_ready() && !ui.get_devices_ready());
-        assert_eq!(ui.get_audio_error().as_str(), "Reconnect previous output for recovery");
+        apply_device_result(&ui, &mut state.borrow_mut(), Ok(device_scan(vec![
+            reconnect_device("speakers", "Speakers", false),
+            reconnect_device("cable", "CABLE Input", true),
+        ])));
+        assert_eq!(ui.get_device_refresh_state(), 2);
+        assert!(!state.borrow().scans.pending() && !ui.get_recovery_ready() && ui.get_devices_ready());
+        assert_eq!(ui.get_cable_presence(), 1);
+        assert!(state.borrow().scans.recovery.is_some());
         request_device_refresh(&ui, &mut state.borrow_mut());
-        assert!(matches!(requests.try_recv().unwrap(), background::Job::Initialize(_)));
+        assert!(requests.try_recv().is_err(), "Repeated refresh must not queue another recovery");
+        apply_initialization_result(&ui, &mut state.borrow_mut(), Err(background::PendingRecovery { routes: Vec::new(), roles: vec![1], volume: true }.into()));
+        assert!(!selection_can_start_or_stop(&ui, &state.borrow()));
+        assert_eq!(ui.get_audio_error(), recovery_notice(ui.get_english(), false));
+        present_recovery_failure(&ui, &mut state.borrow_mut(), recovery_notice(ui.get_english(), true));
+        assert_eq!(ui.get_audio_error(), recovery_notice(ui.get_english(), true));
+        request_device_refresh(&ui, &mut state.borrow_mut());
+        assert!(matches!(requests.try_recv().unwrap(), background::Job::Scan(_, background::Scan::Initialize(_,None))));
+        apply_device_result(&ui, &mut state.borrow_mut(), Ok(device_scan(vec![])));
+        assert_eq!(ui.get_device_refresh_state(), 2);
+        assert!(state.borrow().scans.recovery.is_some());
         apply_initialization_result(&ui, &mut state.borrow_mut(), Ok(()));
         assert!(ui.get_recovery_ready());
         assert!(state.borrow().error.is_none());
-        assert!(state.borrow().initialization_error.is_none());
+        assert!(state.borrow().recovery_error.is_none());
         assert!(ui.get_audio_error().is_empty());
-        assert_eq!(ui.get_device_refresh_state(), 1, "Initialization success still waits for inventory completion");
-        assert!(state.borrow().devices_pending);
-        apply_device_result(&ui, &mut state.borrow_mut(), Ok(vec![]));
+        assert!(!state.borrow().scans.recovery.is_some());
         assert_eq!(ui.get_device_refresh_state(), 2);
         assert!(ui.get_audio_error().is_empty());
         assert!(state.borrow().error.is_none());
@@ -3107,8 +3877,9 @@ mod tray_scroll_tests {
     fn device_reconnect_recovery_retry_preserves_newer_errors_in_each_channel() {
         let ui = reconnect_ui();
         let state = inert_state(std::env::temp_dir().join("maxi-104-reconnect-owned-error-inert"), Settings::default());
+        let original = recovery_notice(ui.get_english(), false);
         for (state_replaced, ui_replaced) in [(true, true), (true, false), (false, true)] {
-            apply_initialization_result(&ui, &mut state.borrow_mut(), Err(anyhow::anyhow!("Original recovery failure")));
+            apply_initialization_result(&ui, &mut state.borrow_mut(), Err(background::PendingRecovery { routes: Vec::new(), roles: vec![1], volume: true }.into()));
             if state_replaced { state.borrow_mut().error = Some("Newer safe-exit failure".into()); }
             if ui_replaced { ui.set_audio_error("Newer audio failure".into()); }
             apply_initialization_result(&ui, &mut state.borrow_mut(), Ok(()));
@@ -3116,60 +3887,54 @@ mod tray_scroll_tests {
             let expected_ui = if ui_replaced { "Newer audio failure" } else { "" };
             assert_eq!(state.borrow().error.as_deref(), expected_state);
             assert_eq!(ui.get_audio_error().as_str(), expected_ui);
-            assert!(state.borrow().initialization_error.is_none());
-            apply_device_result(&ui, &mut state.borrow_mut(), Ok(vec![]));
+            assert!(state.borrow().recovery_error.is_none());
+            apply_device_result(&ui, &mut state.borrow_mut(), Ok(device_scan(vec![])));
             assert_eq!(state.borrow().error.as_deref(), expected_state, "Inventory success does not own audio/recovery errors");
             assert_eq!(ui.get_audio_error().as_str(), expected_ui);
         }
         // Ownership is consumed once; a later equal message has no stale owner.
-        state.borrow_mut().error = Some("Original recovery failure".into());
-        ui.set_audio_error("Original recovery failure".into());
+        state.borrow_mut().error = Some(original.into());
+        ui.set_audio_error(original.into());
         apply_initialization_result(&ui, &mut state.borrow_mut(), Ok(()));
-        assert_eq!(state.borrow().error.as_deref(), Some("Original recovery failure"));
-        assert_eq!(ui.get_audio_error().as_str(), "Original recovery failure");
+        assert_eq!(state.borrow().error.as_deref(), Some(original));
+        assert_eq!(ui.get_audio_error().as_str(), original);
     }
 
     #[test]
     fn tray_start_rechecks_readiness_and_never_toggles_a_running_engine() {
-        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-        slint::platform::set_platform(Box::new(Headless(adapter))).unwrap();
-        let ui = AppWindow::new().unwrap();
+        let ui = reconnect_ui();
         let state = inert_state(std::env::temp_dir().join("maxi-tray-start-inert"), Settings::default());
-        let accepted = Rc::new(Cell::new(0));
-        let count = accepted.clone(); let weak = ui.as_weak(); let callback_state = state.clone();
-        // Replace only the service boundary: the shared production readiness
-        // gate and adapter run; no initialization or audio jobs are submitted.
-        ui.on_toggle_audio(move || {
-            let ui = weak.upgrade().unwrap();
-            let state = callback_state.borrow_mut();
-            assert!(audio_toggle_allowed(&ui, &state));
-            assert!(!ui.get_running(), "A stale Run must never reach the Stop branch");
-            drop(state); // Match the production callback's mutable State access.
-            count.set(count.get() + 1);
-            ui.set_busy(true); // Accepted production start marks busy before returning.
-        });
-        apply_devices(&ui, &mut state.borrow_mut(), vec![reconnect_device("speakers", "Speakers", false)]);
+        let (jobs, requests) = std::sync::mpsc::channel();
+        let (_results, events) = std::sync::mpsc::channel();
+        state.borrow_mut().background = background::Background { jobs, events };
+        let tray_start = || request_audio_run(&ui, &mut state.borrow_mut(), RunOrigin::Tray);
+        ui.on_toggle_audio(|| panic!("A queued Run reached the Stop callback"));
         for blocked in 0..5 {
-            ui.set_running(false);
             ui.set_busy(blocked == 0);
             state.borrow_mut().components.busy = blocked == 1;
             ui.set_devices_ready(blocked != 2);
             ui.set_recovery_ready(blocked != 3);
             state.borrow_mut().exiting = blocked == 4;
-            handle_tray_start(&ui, &state);
-            assert_eq!(accepted.get(), 0, "Readiness guard {blocked} was bypassed");
+            assert!(!tray_start(), "Readiness guard {blocked} was bypassed");
+            assert!(requests.try_recv().is_err());
         }
         state.borrow_mut().exiting = false;
-        ui.set_busy(false); ui.set_devices_ready(true); ui.set_recovery_ready(true);
-        handle_tray_start(&ui, &state);
-        handle_tray_start(&ui, &state); // Duplicate while the first start is pending.
-        assert_eq!(accepted.get(), 1);
-        ui.set_busy(false); ui.set_running(true);
+        assert!(tray_start());
+        assert!(matches!(requests.try_recv().unwrap(), background::Job::Scan(_, background::Scan::BeforeRun)));
+        assert!(!tray_start());
+        assert!(requests.try_recv().is_err());
+
+        // Model completion without starting an engine or changing host audio.
+        assert!(state.borrow_mut().pending_run.take().is_some());
+        ui.set_run_checking(false);
+        ui.set_busy(false);
+        ui.set_running(true);
         for paused in [false, true] {
             ui.set_paused(paused);
-            handle_tray_start(&ui, &state); // Queued old Run after start completes.
-            assert!(ui.get_running()); assert_eq!(ui.get_paused(), paused);
-            assert_eq!(accepted.get(), 1);
+            assert!(!tray_start());
+            assert!(ui.get_running());
+            assert_eq!(ui.get_paused(), paused);
+            assert!(requests.try_recv().is_err());
         }
     }
 
@@ -3318,7 +4083,7 @@ mod tray_scroll_tests {
         handle_tray_scroll(&ui, &state, &osd, ui.get_mode() == 0, 1, (20, 30));
         assert_eq!(ui.get_volume_notice(), "Volume target · 8%");
         state.borrow().settings.save(&data).unwrap();
-        let saved = Settings::load(&data);
+        let saved = Settings::load(&data).unwrap();
         assert_eq!(saved.target, 8);
         assert_eq!((&*saved.output_id, &*saved.source_id), ("selected-output", "selected-source"));
         assert!(osd.borrow().is_none(), "Visible main UI must retain its existing in-app notification route");
@@ -3710,6 +4475,112 @@ mod audio_control_mode_tests {
     }
 
     #[test]
+    fn rec_id_replacement_button_requires_a_separate_choice() {
+        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(Headless(adapter.clone(), clock.clone()))).unwrap();
+        let ui = AppWindow::new().unwrap();
+        ui.set_devices_ready(true);
+        ui.set_recovery_ready(false);
+        ui.set_recovering_audio(false);
+        ui.set_can_replace_route(true);
+        ui.set_recovery_targets(strings(vec!["Choose".into(),"Speaker".into()]));
+        let count = Rc::new(Cell::new(0));
+        let clicks = count.clone();
+        ui.on_replace_route(move || clicks.set(clicks.get()+1));
+        ui.show().unwrap();
+        let render = || {
+            clock.set(clock.get()+Duration::from_millis(450));
+            slint::platform::update_timers_and_animations();
+            let size = ui.window().size();
+            let mut pixels = vec![slint::Rgb8Pixel::default(); (size.width*size.height) as usize];
+            adapter.draw_if_needed(|r| { r.render(&mut pixels,size.width as usize); });
+        };
+        for (english,width) in [(true,1280.),(false,860.)] {
+            adapter.set_size(slint::LogicalSize::new(width,700.));
+            ui.set_english(english);
+            ui.set_recovery_detail(if english { "Pending · Multimedia" } else { "تنظیمات معوق صدا · چندرسانه‌ای" }.into());
+            ui.set_recovery_index(0);
+            render(); render();
+            let bounds=ui.get_recovery_action_bounds();
+            assert!(bounds.width>0. && bounds.x>=0. && bounds.x+bounds.width<=width && bounds.y+bounds.height<=700., "{width}: {bounds:?}");
+            let before=count.get();
+            click(&ui,bounds);
+            assert_eq!(count.get(),before);
+            ui.set_recovery_index(1);
+            render();
+            click(&ui,ui.get_recovery_action_bounds());
+            assert_eq!(count.get(),before+1);
+        }
+    }
+
+    #[test]
+    fn rec_id_14_refresh_icon_pixels_rotate_and_settle() {
+        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(Headless(adapter.clone(), clock.clone()))).unwrap();
+        let ui = AppWindow::new().unwrap();
+        prepare_refresh_icon(&ui).unwrap();
+        ui.show().unwrap();
+        for (english,width) in [(true,1280.),(false,860.)] {
+            adapter.set_size(slint::LogicalSize::new(width,700.));
+            ui.set_english(english);
+            ui.set_scanning(true);
+            let size=ui.window().size();
+            let mut pixels=vec![slint::Rgb8Pixel::default();(size.width*size.height) as usize];
+            let mut frame=|elapsed| {
+                clock.set(clock.get()+Duration::from_millis(elapsed));
+                slint::platform::update_timers_and_animations();
+                adapter.draw_if_needed(|renderer| {renderer.render(&mut pixels,size.width as usize);});
+                let b=ui.get_device_refresh_button_bounds();
+                let x=(b.x+b.width/2.).round() as usize;
+                let y=(b.y+b.height/2.).round() as usize;
+                assert!(x>=10 && y>=10 && x+10<size.width as usize && y+10<size.height as usize);
+                let mut icon=Vec::new();
+                for row in y-10..y+10 {
+                    let offset=row*size.width as usize+x;
+                    icon.extend_from_slice(&pixels[offset-10..offset+10]);
+                }
+                icon
+            };
+            frame(500);
+            let first=frame(450);
+            let second=frame(238);
+            assert!(first.iter().zip(&second).filter(|(a,b)|a!=b).count()>20,"Refresh image did not move");
+            assert_eq!(ui.get_scan_label().as_str(),if english {"Checking audio devices…"} else {"در حال بررسی دستگاه‌های صوتی…"});
+            ui.set_scanning(false);
+            ui.set_recovering_audio(true);
+            let idle=frame(500);
+            assert_eq!(idle,frame(238));
+            assert_eq!(ui.get_scan_label().as_str(),if english {"Refresh devices"} else {"به‌روزرسانی دستگاه‌ها"});
+        }
+    }
+
+    #[test]
+    fn rec_id_refresh_moves_only_during_scans() {
+        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(Headless(adapter.clone(), clock.clone()))).unwrap();
+        adapter.set_size(slint::LogicalSize::new(1280.,860.));
+        let ui = AppWindow::new().unwrap();
+        ui.show().unwrap();
+        ui.set_scanning(true);
+        let angle = |ms| {
+            clock.set(Duration::from_millis(ms));
+            slint::platform::update_timers_and_animations();
+            ui.get_refresh_angle()
+        };
+        assert_ne!(angle(100),angle(400));
+        ui.set_recovering_audio(true);
+        ui.set_scanning(false);
+        assert_eq!(angle(600),0.);
+        ui.set_run_checking(true);
+        assert_ne!(angle(700),0.);
+        ui.set_run_checking(false);
+        assert_eq!(angle(850),0.);
+    }
+
+    #[test]
     fn sound_controls_require_full_mode_without_losing_saved_preferences() {
         let adapter = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
         let clock = Rc::new(Cell::new(Duration::ZERO));
@@ -3830,6 +4701,10 @@ struct Instance {
 }
 impl Instance {
     fn new() -> Result<Self> {
+        Self::named("Local\\MaxiSoundSet.Rust.v2")
+    }
+
+    fn named(key: &str) -> Result<Self> {
         use windows::{
             core::PCWSTR,
             Win32::{
@@ -3837,22 +4712,28 @@ impl Instance {
                 System::Threading::{CreateEventW, CreateMutexW, SetEvent},
             },
         };
-        let name = core_audio::wide("Local\\MaxiSoundSet.Rust.v2");
-        let activation = core_audio::wide("Local\\MaxiSoundSet.Rust.v2.Activate");
+        let name = core_audio::wide(key);
+        let activation = core_audio::wide(&format!("{key}.Activate"));
         unsafe {
-            let mutex = CreateMutexW(None, false, PCWSTR(name.as_ptr()))?;
-            let owner = GetLastError() != ERROR_ALREADY_EXISTS;
+            // Hold the activation event before publishing the mutex. A fast
+            // second launch can otherwise signal and close it before we open it.
             let event = CreateEventW(None, false, false, PCWSTR(activation.as_ptr()))?;
-            if !owner {
-                SetEvent(event)?;
-            }
-            Ok(Self {
-                mutex,
-                event,
-                owner,
-            })
+            let mutex = CreateMutexW(None, false, PCWSTR(name.as_ptr())).inspect_err(|_| {
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+            })?;
+            let owner = GetLastError() != ERROR_ALREADY_EXISTS;
+            let instance = Self { mutex, event, owner };
+            if !owner { SetEvent(event)?; }
+            Ok(instance)
         }
     }
+}
+fn activation_received(event: windows::Win32::Foundation::HANDLE, state: &mut State, now: Instant) -> bool {
+    if state.exiting || unsafe { windows::Win32::System::Threading::WaitForSingleObject(event, 0).0 != 0 } {
+        return false;
+    }
+    state.scans.request(now);
+    true
 }
 impl Drop for Instance {
     fn drop(&mut self) {

@@ -8,6 +8,14 @@ fn main() {
         .nth(1)
         .unwrap();
     println!("cargo:rustc-env=MAXI_APP_VERSION={version}");
+    assert_eq!(version, env!("CARGO_PKG_VERSION"), "App and installer versions differ");
+    println!("cargo:rerun-if-env-changed=MAXI_APP_PAYLOAD");
+    let payload = std::env::var_os("MAXI_APP_PAYLOAD")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "../MaxiSoundSet-Rust/MaxiSoundSet.exe".into());
+    let payload = std::fs::canonicalize(payload).expect("Build the app before building Setup");
+    println!("cargo:rerun-if-changed={}", payload.display());
+    println!("cargo:rustc-env=MAXI_APP_PAYLOAD={}", payload.display());
     let resource = std::fs::read_to_string("../MaxiSoundSet-Rust/assets/app.rc")
         .unwrap()
         .replace(
@@ -28,7 +36,6 @@ fn main() {
     for p in [
         "../MaxiSoundSet-Rust/Cargo.toml",
         "../MaxiSoundSet-Rust/assets/app.rc",
-        "../MaxiSoundSet-Rust/MaxiSoundSet.exe",
         "../MaxiSoundSet-Rust/LICENSE.txt",
         "assets/EULA_FA.md",
         "assets/EULA_EN.md",

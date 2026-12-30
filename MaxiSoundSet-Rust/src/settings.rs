@@ -27,10 +27,17 @@ pub struct Settings {
     pub was_running: bool,
     pub output_id: String,
     pub source_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_stable_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_stable_id: Option<String>,
     pub auto_route: bool,
     pub last_physical_output_id: String,
     pub debug_log: bool,
     pub english: bool,
+    pub app_update_auto_check: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_app_update_versions: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -52,10 +59,14 @@ impl Default for Settings {
             was_running: false,
             output_id: String::new(),
             source_id: String::new(),
+            output_stable_id: None,
+            source_stable_id: None,
             auto_route: true,
             last_physical_output_id: String::new(),
             debug_log: false,
             english: false,
+            app_update_auto_check: true,
+            dismissed_app_update_versions: Vec::new(),
         }
     }
 }
@@ -94,16 +105,73 @@ pub fn default_hotkeys() -> Vec<HotkeyBinding> {
         enabled: true, modifiers, virtual_key,
     }).collect()
 }
-impl Settings {
-    pub fn load(data: &Path) -> Self {
-        let mut s: Self = fs::read(data.join("settings.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        if s.hotkeys.len() != HOTKEY_ACTION_COUNT {
-            // A malformed/older partial list must not silently shift action IDs.
-            s.hotkeys = default_hotkeys();
+// A normal JSON map keeps only the last occurrence. Reject duplicates before
+// interpreting device evidence or merging a user's extension fields.
+pub(crate) fn checked_json(bytes: &[u8]) -> Result<serde_json::Value> {
+    use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+    struct Checked(serde_json::Value);
+    struct Reader;
+    impl<'de> Deserialize<'de> for Checked {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(Reader)
         }
+    }
+    impl<'de> Visitor<'de> for Reader {
+        type Value = Checked;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON with unique object keys")
+        }
+        fn visit_unit<E>(self) -> Result<Checked, E> { Ok(Checked(serde_json::Value::Null)) }
+        fn visit_bool<E>(self, v: bool) -> Result<Checked, E> { Ok(Checked(v.into())) }
+        fn visit_i64<E>(self, v: i64) -> Result<Checked, E> { Ok(Checked(v.into())) }
+        fn visit_u64<E>(self, v: u64) -> Result<Checked, E> { Ok(Checked(v.into())) }
+        fn visit_f64<E>(self, v: f64) -> Result<Checked, E> { Ok(Checked(v.into())) }
+        fn visit_str<E>(self, v: &str) -> Result<Checked, E> { Ok(Checked(v.into())) }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Checked, A::Error> {
+            let mut rows = Vec::new();
+            while let Some(Checked(value)) = seq.next_element()? { rows.push(value); }
+            Ok(Checked(serde_json::Value::Array(rows)))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Checked, A::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if fields.contains_key(&key) { return Err(A::Error::custom("Duplicate JSON key")); }
+                fields.insert(key, map.next_value::<Checked>()?.0);
+            }
+            Ok(Checked(serde_json::Value::Object(fields)))
+        }
+    }
+    Ok(serde_json::from_slice::<Checked>(bytes)?.0)
+}
+
+const OPTIONAL_FIELDS: [&str; 3] = ["output_stable_id", "source_stable_id", "dismissed_app_update_versions"];
+
+impl Settings {
+    fn read_document(data: &Path) -> Result<Option<(Self, serde_json::Value)>> {
+        let bytes = match fs::read(data.join("settings.json")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            result => result.context("Cannot read settings.json. Check file access and retry.")?,
+        };
+        let document = checked_json(&bytes)
+            .context("Invalid settings.json. Restore a valid backup and retry.")?;
+        let fields = document.as_object().context("Expected an object in settings.json")?;
+        // All released preference files through 1.0.5 are unversioned.
+        for key in ["schema", "schema_version", "schemaVersion", "settings_version", "settingsVersion", "version"] {
+            anyhow::ensure!(document.get(key).is_none(),
+                "Unsupported settings.json version. Open it with the version that saved it.");
+        }
+        let known = serde_json::to_value(Self::default())?;
+        anyhow::ensure!(fields.is_empty() || fields.keys().any(|key|
+            known.get(key).is_some() || OPTIONAL_FIELDS.contains(&key.as_str())),
+            "Unrecognized settings.json format");
+        let settings = Self::deserialize(&document).context("Invalid settings.json fields")?;
+        anyhow::ensure!(settings.hotkeys.len() == HOTKEY_ACTION_COUNT,
+            "Unsupported shortcut list in settings.json. Restore a compatible backup.");
+        Ok(Some((settings, document)))
+    }
+
+    pub fn load(data: &Path) -> Result<Self> {
+        let Some((mut s, _)) = Self::read_document(data)? else { return Ok(Self::default()) };
         s.mode = s.mode.clamp(0, 1);
         s.target = s.target.clamp(0, if s.mode == 0 { 100 } else { 200 });
         s.default_volume = s.default_volume.clamp(0, 100);
@@ -120,10 +188,30 @@ impl Settings {
         s.mode = s.mode.clamp(0, 1);
         s.profile = s.profile.clamp(0, 7);
         s.last_profile = s.last_profile.clamp(1, 7);
-        s
+        Ok(s)
     }
     pub fn save(&self, data: &Path) -> Result<()> {
-        write_json(&data.join("settings.json"), self)
+        // Recheck the file at save time too. An asynchronous save may have
+        // been requested before an incompatible file appeared on disk.
+        let mut next = serde_json::to_value(self)?;
+        if let Some((_, mut old)) = Self::read_document(data)? {
+            let fields = old.as_object_mut().unwrap();
+            for key in OPTIONAL_FIELDS {
+                fields.remove(key);
+            }
+            if let Some(previous) = fields.get("hotkeys").and_then(|v| v.as_array()) {
+                for (binding, original) in next["hotkeys"].as_array_mut().unwrap().iter_mut().zip(previous) {
+                    if let Some(extra) = original.as_object() {
+                        for (key, value) in extra {
+                            binding.as_object_mut().unwrap().entry(key).or_insert_with(|| value.clone());
+                        }
+                    }
+                }
+            }
+            fields.append(next.as_object_mut().unwrap());
+            next = old;
+        }
+        write_json(&data.join("settings.json"), &next)
     }
 }
 pub fn data_directory() -> Result<PathBuf> {
@@ -168,6 +256,68 @@ pub fn write_json<T: Serialize>(file: &Path, value: &T) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn fixture(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("rel-rec-02-{}-{name}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn rel_rec_02_refuses_overwriting_unreadable_or_future_preferences() {
+        let data = fixture("invalid");
+        let file = data.join("settings.json");
+        for bytes in [r#"{"target":"#, r#"{"target":"wrong"}"#, "null", "[]",
+                      r#"{"schema_version":99,"target":55}"#, r#"{"schema_version":null}"#,
+                      r#"{"target":20,"schema":99}"#, r#"{"future_only":true}"#,
+                      r#"{"target":40,"extra":{"a":1,"a":2}}"#, r#"{"hotkeys":[]}"#] {
+            fs::write(&file, bytes).unwrap();
+            assert!(Settings::load(&data).is_err());
+            assert!(Settings::default().save(&data).is_err(), "{bytes}");
+            assert_eq!(fs::read(&file).unwrap(), bytes.as_bytes());
+        }
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(data).unwrap();
+    }
+
+    #[test]
+    fn rel_rec_02_keeps_extensions_without_reviving_cleared_values() {
+        let data = fixture("extensions");
+        let file = data.join("settings.json");
+        let mut old = serde_json::to_value(Settings::default()).unwrap();
+        old["custom"] = serde_json::json!({"label":"آزمون","levels":[1,2]});
+        old["hotkeys"][2]["label"] = serde_json::json!("custom");
+        old["hotkeys"][2]["enabled"] = serde_json::json!(false);
+        old["output_stable_id"] = serde_json::json!("old");
+        old["dismissed_app_update_versions"] = serde_json::json!(["1.0.6"]);
+        fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut current = Settings::load(&data).unwrap();
+        current.output_stable_id = None;
+        current.dismissed_app_update_versions.clear();
+        current.target = 64;
+        current.save(&data).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["custom"], old["custom"]);
+        assert_eq!(saved["hotkeys"], old["hotkeys"]);
+        assert_eq!(saved["target"], 64);
+        assert!(saved.get("output_stable_id").is_none());
+        assert!(saved.get("dismissed_app_update_versions").is_none());
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(data).unwrap();
+    }
+
+    #[test]
+    fn update_preferences_migrate_and_round_trip() {
+        let mut old: Settings = serde_json::from_str(r#"{"target":44}"#).unwrap();
+        assert!(old.app_update_auto_check);
+        assert!(old.dismissed_app_update_versions.is_empty());
+        old.app_update_auto_check = false;
+        old.dismissed_app_update_versions = vec!["1.0.6".into(), "1.0.7".into()];
+        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(!restored.app_update_auto_check);
+        assert_eq!(restored.dismissed_app_update_versions, old.dismissed_app_update_versions);
+        assert_eq!(restored.target, 44);
+    }
+
     #[test]
     fn verified_output_hint_migrates_and_persists_without_changing_user_selection() {
         let mut settings: Settings = serde_json::from_str(r#"{"output_id":"","source_id":"chosen-cable","auto_route":false}"#).unwrap();
@@ -191,7 +341,7 @@ mod tests {
             ..Settings::default()
         };
         s.save(&data).unwrap();
-        let loaded = Settings::load(&data);
+        let loaded = Settings::load(&data).unwrap();
         assert_eq!(loaded.target, 100);
         assert_eq!(loaded.default_volume, 50);
         assert_eq!(loaded.profile, 7);
@@ -202,7 +352,7 @@ mod tests {
             ..s
         };
         s.save(&data).unwrap();
-        let loaded = Settings::load(&data);
+        let loaded = Settings::load(&data).unwrap();
         assert_eq!(loaded.target, 200);
         assert_eq!(loaded.eq_bands, [-4.5; 10]);
         std::fs::remove_file(data.join("settings.json")).unwrap();
@@ -250,13 +400,13 @@ mod tests {
         let data = std::env::temp_dir().join(format!("maxi-default-volume-{}", std::process::id()));
         let s = Settings { target: 20, default_volume: 20, ..Settings::default() };
         s.save(&data).unwrap();
-        let loaded = Settings::load(&data);
+        let loaded = Settings::load(&data).unwrap();
         assert_eq!(loaded.target, 20);
         assert_eq!(loaded.default_volume, 20);
 
         let invalid = Settings { default_volume: 150, ..loaded };
         invalid.save(&data).unwrap();
-        assert_eq!(Settings::load(&data).default_volume, 100);
+        assert_eq!(Settings::load(&data).unwrap().default_volume, 100);
         std::fs::remove_file(data.join("settings.json")).unwrap();
         std::fs::remove_dir(data).unwrap();
     }

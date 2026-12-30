@@ -102,6 +102,7 @@ pub enum Action {
         windows_mode: bool,
     },
     Exit,
+    SafeExit,
     Refresh,
     Repaint,
     FitWindow,
@@ -116,12 +117,17 @@ pub struct Tray {
     mouse_hook: Option<HHOOK>,
     pub events: Option<Receiver<Action>>,
     registered: bool,
+    isolated: bool,
     tooltip: String,
     hotkey_ids: Vec<i32>,
     pub hotkey_errors: Vec<(usize, String)>,
 }
 impl Tray {
     pub fn new() -> Result<Self> {
+        Self::create(false)
+    }
+
+    pub fn create(isolated: bool) -> Result<Self> {
         crate::osd::ensure_vazir_registered()
             .context("Could not register embedded Vazir fonts for the tray popup")?;
         EXIT_MESSAGE.store(
@@ -198,10 +204,12 @@ impl Tray {
             mouse_hook: None,
             events: Some(events),
             registered: false,
+            isolated,
             tooltip: "MAXI SOUNDSET · Standby".into(),
             hotkey_ids: Vec::new(),
             hotkey_errors: Vec::new(),
         };
+        if isolated { return Ok(tray); }
         match tray.register() {
             Ok(()) => log::info!("Native Windows system tray icon registered"),
             Err(e) => log::warn!("Native tray is unavailable in this Windows session: {e:#}. Reopen the EXE to show Maxi."),
@@ -423,6 +431,7 @@ impl Tray {
         data
     }
     pub fn register(&mut self) -> Result<()> {
+        if self.isolated { return Ok(()); }
         invalidate_scroll(true);
         self.registered = unsafe { Shell_NotifyIconW(NIM_ADD, &self.data()) }.as_bool();
         anyhow::ensure!(
@@ -469,7 +478,7 @@ impl Tray {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
-        if tooltip != self.tooltip {
+        if !self.isolated && tooltip != self.tooltip {
             self.tooltip = tooltip;
             if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data()) }.as_bool() {
                 let _ = self.register();
@@ -844,8 +853,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         return LRESULT(0);
     }
     if message != 0 && message == EXIT_MESSAGE.load(Ordering::Relaxed) {
-        // Use the same shutdown path as Exit app, including audio restoration.
-        dispatch_after_scroll(hwnd, Action::Exit);
+        dispatch_after_scroll(hwnd, Action::SafeExit);
         return LRESULT(0);
     }
     if message == SCROLL_WAKE {

@@ -11,6 +11,7 @@ mod cable_evidence;
 mod official_cable;
 mod platform;
 mod running_app;
+mod window_placement;
 use anyhow::{Context, Result};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{
@@ -146,7 +147,8 @@ fn bootstrap() -> Result<Option<PathBuf>> {
             std::env::temp_dir().join(format!("MAXI-SOUNDSET-Uninstall-{}", operations::nonce()));
         fs::create_dir(&helper_dir)?;
         let helper = helper_dir.join("Uninstall.exe");
-        fs::copy(&exe, &helper)?;
+        operations::copy_generated_executable(&exe, &helper)
+            .context("Creating temporary uninstall helper")?;
         let mut command = std::process::Command::new(helper);
         command.arg("--uninstall-root").arg(root);
         if args.get(1).is_some_and(|s| s == "--uninstall-self-test") {
@@ -399,6 +401,7 @@ fn run() -> Result<()> {
                         u.set_busy(false);
                         match result {
                             Ok(p) => {
+                                u.set_error("".into());
                                 u.set_install_path(p.display().to_string().into());
                                 u.set_progress(1.);
                                 u.set_step(4)
@@ -502,7 +505,10 @@ fn run() -> Result<()> {
         );
         timer.start(slint::TimerMode::Repeated,Duration::from_millis(700),move||{let Some(u)=w.upgrade()else{return};let i=index.get();let result=(||->Result<()>{match i{0=>snapshot(&u,&dir.join("Welcome-FA.png"))?,1=>u.set_step(1),2=>{snapshot(&u,&dir.join("Agreement-FA.png"))?;anyhow::ensure!(u.get_agreement_content_height()>u.get_agreement_visible_height(),"Persian agreement is not scrollable");u.set_agreement_scroll_y(-(u.get_agreement_content_height()-u.get_agreement_visible_height()));},3=>{snapshot(&u,&dir.join("Agreement-End-FA.png"))?;u.set_agreement_scroll_y(0.);u.set_step(2);u.set_accepted(true)},4=>snapshot(&u,&dir.join("Location-FA.png"))?,5=>{u.set_english(true);u.invoke_language_changed();u.set_step(0)},6=>snapshot(&u,&dir.join("Welcome-EN.png"))?,7=>u.set_step(1),8=>{snapshot(&u,&dir.join("Agreement-EN.png"))?;anyhow::ensure!(u.get_agreement_content_height()>u.get_agreement_visible_height(),"English agreement is not scrollable");u.set_agreement_scroll_y(-(u.get_agreement_content_height()-u.get_agreement_visible_height()));},9=>{snapshot(&u,&dir.join("Agreement-End-EN.png"))?;u.set_agreement_scroll_y(0.);u.set_step(3);u.set_busy(true);u.set_progress(0.56)},10=>snapshot(&u,&dir.join("Installing-EN.png"))?,11=>{u.set_busy(false);u.set_step(4)},12=>snapshot(&u,&dir.join("Finish-EN.png"))?,13=>{u.set_uninstall(true);u.set_step(1);u.set_english(false);u.invoke_language_changed();u.set_cable_presence(1);u.set_cable_provenance(2);u.set_fallback_state(1);u.set_fallback_name("Redragon Speakers".into());u.set_default_route_state(2);u.set_recovery_state(1);u.set_remove_cable(true);u.set_playback_outputs(Rc::new(VecModel::from(vec![PlaybackOutput{id:"fixture-physical".into(),name:"Redragon Speakers".into()},PlaybackOutput{id:"fixture-second".into(),name:"Headphones".into()}])).into());u.set_playback_output_names(Rc::new(VecModel::from(vec![slint::SharedString::from("Redragon Speakers"),slint::SharedString::from("Headphones")])).into());u.set_selected_output_index(0);u.set_selected_output_id("fixture-physical".into())},14=>{u.set_app_running(true);snapshot(&u,&dir.join("Uninstall-Running-FA.png"))?;u.set_english(true);u.invoke_language_changed()},15=>{snapshot(&u,&dir.join("Uninstall-Running-EN.png"))?;u.set_closing_app(true);u.set_busy(true)},16=>{snapshot(&u,&dir.join("Uninstall-Closing-EN.png"))?;u.set_closing_app(false);u.set_busy(false);u.set_app_running(false)},17=>snapshot(&u,&dir.join("Uninstall-EN.png"))?,18=>{u.set_english(false);u.invoke_language_changed()},19=>snapshot(&u,&dir.join("Uninstall-FA.png"))?,20=>{anyhow::ensure!(motion_seen.get(),"No animated intermediate page state observed");fs::write(dir.join("ui-smoke.txt"),format!("PASS: bilingual FA/EN installer; complete Persian and English agreements scroll to their final section and end marker; RTL step placement; Vazir; welcome/agreement/location/progress/finish/uninstall screens; app version v{}; updated GPLv3 terms; MaxiSpace.dev / 2026 and brand rights; animated intermediate page states observed; isolated screenshots only; no host installation performed\n", operations::VERSION))?;let _=slint::quit_event_loop();},_=>()}Ok(())})();if let Err(e)=result{let _=fs::write(dir.join("ui-smoke.txt"),format!("FAIL {e:#}"));let _=slint::quit_event_loop();}index.set(i+1)});
     }
-    ui.run()?;
+    ui.show()?;
+    window_placement::after_show(&ui);
+    slint::run_event_loop()?;
+    ui.hide()?;
     Ok(())
 }
 fn snapshot(ui: &InstallerWindow, path: &Path) -> Result<()> {
@@ -759,3 +765,9 @@ fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod live_update_trial;
+
+#[cfg(test)]
+mod installer_visual_tests;
